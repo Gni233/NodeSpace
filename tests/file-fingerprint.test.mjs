@@ -12,11 +12,12 @@ const moduleUrl = text => 'data:text/javascript;base64,' + Buffer.from(compile(t
 const adapterUrl = moduleUrl(await read('file-adapter'));
 const adapterTypes = await import(adapterUrl);
 const { createFSAAdapter } = await import(moduleUrl((await read('file-system')).replace("'./file-adapter'", JSON.stringify(adapterUrl))));
+const registerPlugin = () => ({});
 
 test('mobile storage detects the native platform through the Capacitor runtime', async () => {
   const code = compile(await read('fs-mobile')).replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
   let native = true;
-  const isCapacitor = new Function('Capacitor', `${code}\nreturn isCapacitor;`)({ isNativePlatform: () => native });
+  const isCapacitor = new Function('Capacitor', 'registerPlugin', `${code}\nreturn isCapacitor;`)({ isNativePlatform: () => native }, registerPlugin);
   assert.equal(isCapacitor(), true);
   native = false;
   assert.equal(isCapacitor(), false);
@@ -51,8 +52,8 @@ test('mobile graph metadata drops the platform URI and requires a real timestamp
       return result;
     },
   };
-  const create = new Function('Filesystem', 'Directory', 'isRelativeFilePath', 'ok', 'err', `${code}\nreturn createCapacitorAdapter;`)(
-    filesystem, { Data: 'DATA' }, isRelativeFilePath, ok, err,
+  const create = new Function('Filesystem', 'Directory', 'registerPlugin', 'isRelativeFilePath', 'ok', 'err', `${code}\nreturn createCapacitorAdapter;`)(
+    filesystem, { Data: 'DATA' }, registerPlugin, isRelativeFilePath, ok, err,
   );
   const mobile = create();
   assert.deepEqual(await mobile.statFile('笔记.json'), { ok: true, value: { size: 12, mtime: 1234, ctime: 1000 } });
@@ -70,8 +71,8 @@ test('native graph writes valid UTF-8 JSON and reads it back without base64 conv
     writeFile: async ({ path, data, encoding }) => files.set(path, Buffer.from(data, encoding || 'base64')),
     readFile: async ({ path, encoding }) => ({ data: files.get(path).toString(encoding || 'base64') }),
   };
-  const getIO = new Function('Filesystem', 'Directory', 'Encoding', `${code}\nreturn { readFileMobile, writeFileMobile };`);
-  const { readFileMobile, writeFileMobile } = getIO(filesystem, { Data: 'DATA' }, { UTF8: 'utf8' });
+  const getIO = new Function('Filesystem', 'Directory', 'Encoding', 'registerPlugin', `${code}\nreturn { readFileMobile, writeFileMobile };`);
+  const { readFileMobile, writeFileMobile } = getIO(filesystem, { Data: 'DATA' }, { UTF8: 'utf8' }, registerPlugin);
   const content = { nodes: [{ id: 'one', label: '手机记录' }], edges: [], groups: [] };
   assert.equal(await writeFileMobile('Mobile.json', content), true);
   assert.deepEqual(JSON.parse(files.get('graphs/Mobile.json').toString('utf8')), content);

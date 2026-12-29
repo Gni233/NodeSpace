@@ -57,6 +57,7 @@ export interface StructureProjection {
   nodes: any[];
   edges: any[];
   hiddenNodeIds: Set<string>;
+  collapsedParentByMember?: Map<string, string>;
 }
 
 /** Read-only metadata used to render an expanded structure's boundary. */
@@ -629,7 +630,7 @@ export function getStructureProjection(graph: GraphData): StructureProjection {
     }
   }
 
-  return { nodes, edges, hiddenNodeIds };
+  return { nodes, edges, hiddenNodeIds, collapsedParentByMember };
 }
 
 export function createStructureNode(graph: GraphData, memberIds: string[], label: string): any {

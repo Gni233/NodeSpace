@@ -11,6 +11,9 @@ export interface MarkdownMathExpression {
 type Span = { from: number; to: number };
 type MathPart = MarkdownMathExpression | Span;
 
+const amountBeforeChineseProse = /^\d+(?:[,.]\d+)*\s*[，。、；：！？（]\s*\p{Script=Han}/u;
+const inlineMathOperators = /[\\+*/=<>^_-]/;
+
 const endOfLine = (source: string, from: number) => {
   const end = source.indexOf('\n', from);
   return end === -1 ? source.length : end;
@@ -81,7 +84,7 @@ function readFormula(source: string, from: number, opening: number, lineEnd: num
       if (!formula || (!displayMode && formula.includes('`'))) return null;
       // An amount introducing prose is usually a price. Numeric formulas with
       // units, commands, or operators still use ordinary inline delimiters.
-      if (!displayMode && /^\d[\d,.]*\s+\p{L}{2,}/u.test(formula) && !/[\\+*/=<>^_-]/.test(formula)) return null;
+      if (!displayMode && /^\d[\d,.]*\s+\p{L}{2,}/u.test(formula) && !inlineMathOperators.test(formula)) return null;
       return { from, to, formula, displayMode };
     }
     if (!displayMode) return null;
@@ -112,7 +115,13 @@ function scanMath(source: string): MathPart[] {
         continue;
       }
       const opening = runEnd(source, at);
-      const expression = opening - at <= 2 ? readFormula(source, at, opening, lineEnd, skipped[block]?.from ?? source.length) : null;
+      const limit = skipped[block]?.from ?? source.length;
+      let expression = opening - at <= 2 ? readFormula(source, at, opening, lineEnd, limit) : null;
+      if (expression && !expression.displayMode && amountBeforeChineseProse.test(expression.formula)
+        && !inlineMathOperators.test(expression.formula) && readFormula(source, expression.to - 1, expression.to, lineEnd, limit)) {
+        // The dollar after the amount's prose opens the next complete inline formula.
+        expression = null;
+      }
       if (expression) parts.push(expression);
       at = expression?.to ?? opening;
     } else {
@@ -127,8 +136,8 @@ export function findMarkdownMath(markdown: string): MarkdownMathExpression[] {
   return scanMath(markdown).filter((part): part is MarkdownMathExpression => 'formula' in part);
 }
 
-export function renderMarkdownMath(formula: string, displayMode: boolean): string {
-  return katex.renderToString(formula, { displayMode, throwOnError: false, trust: false, strict: 'ignore' });
+export function renderMarkdownMath(formula: string, displayMode: boolean, throwOnError = false): string {
+  return katex.renderToString(formula, { displayMode, throwOnError, trust: false, strict: 'ignore' });
 }
 
 /** Protect TeX from the Markdown renderer's own emphasis and escape handling. */
@@ -140,16 +149,25 @@ export function renderMathInMarkdown(markdown: string, renderMarkdown: (source: 
   let from = 0;
   const source: string[] = [];
   const formulas: string[] = [];
+  const literals: string[] = [];
   for (const part of parts) {
     source.push(markdown.slice(from, part.from));
     if ('formula' in part) {
       source.push(`${token}${formulas.length}\ue002`);
       formulas.push(renderMarkdownMath(part.formula, part.displayMode));
+      literals.push(markdown.slice(part.from, part.to));
     } else {
       source.push('$');
     }
     from = part.to;
   }
   source.push(markdown.slice(from));
-  return renderMarkdown(source.join('')).replace(new RegExp(`${token}(\\d+)\ue002`, 'g'), (_match, index) => formulas[Number(index)]);
+  const marker = `${token}(\\d+)\ue002`;
+  const attributeMarker = new RegExp(marker, 'g');
+  // Replace formulas in rendered text. Within a generated tag, keep TeX as escaped attribute text.
+  return renderMarkdown(source.join('')).replace(new RegExp(`<[^>]*>|${marker}`, 'g'), (match, index) => {
+    if (index !== undefined) return formulas[Number(index)];
+    return match.replace(attributeMarker, (_token, attributeIndex) => literals[Number(attributeIndex)]
+      .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;'));
+  });
 }

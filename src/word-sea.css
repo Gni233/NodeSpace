@@ -1,0 +1,59 @@
+.ns-word-sea-markers[hidden], .ns-word-sea-marker[hidden] { display: none; }
+.ns-word-sea-markers {
+  position: fixed;
+  z-index: 11;
+  inset: 0 auto auto 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.ns-word-sea-marker {
+  position: absolute;
+  inset: 0 auto auto 0;
+  box-sizing: border-box;
+  min-height: 23px;
+  max-width: min(156px, calc(100% - 8px));
+  padding: 3px 8px 4px 7px;
+  overflow: hidden;
+  border: 1px solid var(--ns-stroke);
+  border-inline-start: 2px solid color-mix(in srgb, var(--fg-accent) 56%, var(--ns-stroke));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg-surface) 79%, transparent);
+  color: var(--fg-text);
+  font: 500 11px/1.25 var(--fg-font-family, system-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.ns-word-sea-marker:focus-visible { outline: 1px solid var(--fg-accent); outline-offset: 2px; }
+.ns-word-sea-marker > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ns-word-sea-marker[data-edge] {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  height: 28px;
+  padding: 2px 8px;
+  overflow: visible;
+  border-inline-start-width: 1px;
+  border-radius: 7px;
+  background: var(--ns-frosted-panel);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.ns-word-sea-marker[data-edge][hidden] { display: none; }
+.ns-word-sea-marker[data-edge]:disabled { pointer-events: none; }
+.ns-word-sea-marker[data-edge]:hover { border-color: var(--fg-accent); }
+.ns-word-sea-marker[data-edge]::before {
+  content: '';
+  flex: 0 0 5px;
+  height: 5px;
+  border: solid var(--fg-accent);
+  border-width: 1px 1px 0 0;
+}
+.ns-word-sea-marker[data-edge='left']::before { transform: rotate(225deg); }
+.ns-word-sea-marker[data-edge='right']::before { transform: rotate(45deg); }
+.ns-word-sea-marker[data-edge='top']::before { transform: rotate(-45deg); }
+.ns-word-sea-marker[data-edge='bottom']::before { transform: rotate(135deg); }
+@media (any-pointer: coarse) {
+  .ns-word-sea-marker[data-edge]::after { content: ''; position: absolute; inset: -8px 0; }
+}

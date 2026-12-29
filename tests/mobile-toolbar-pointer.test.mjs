@@ -30,7 +30,7 @@ function harness() {
     clampPosition() {},
   };
   context.bar = {
-    style: {}, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ left: 50, top: 700 }),
+    style: {}, classList: { add() {}, remove() {}, toggle() {} }, getBoundingClientRect: () => ({ left: 50, top: 700 }),
     setPointerCapture(id) { context.captures++; captured.add(id); },
     hasPointerCapture: id => captured.has(id),
     releasePointerCapture: id => captured.delete(id),

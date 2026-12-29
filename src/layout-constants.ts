@@ -23,6 +23,7 @@ export const Z_LOADING = 5;
 export const Z_FLOATING_UI = 10; // 顶栏、侧边栏、底部设置面板
 export const Z_MOBILE_TOOLBAR = 11; // 移动端浮动工具栏
 export const Z_MEDIA_OVERLAY = 8; // 多媒体覆盖层容器
+export const Z_MEDIA_READER = 24; // 阅读器在画布控件之上，菜单与设置面板之下
 export const Z_EDIT_PANEL = 21; // 浮动编辑面板
 export const Z_SELECTION_BOX = 20; // 框选矩形
 export const Z_SETTINGS_PANEL = 25; // 设置/预设面板

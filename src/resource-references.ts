@@ -1,9 +1,17 @@
 import type { GraphData } from './data/storage';
+import type { ReferenceEditPreparation } from './reference-edit-session';
+import { markdownExcerptVaultKey, type MarkdownExcerpt } from './markdown-excerpt';
+import { findObsidianBlock } from './obsidian-links';
 import {
+  findMarkdownSection,
+  isVaultMarkdownDocumentRoot,
   joinVaultPath,
   normalizeVaultPath,
+  parseMarkdownSections,
   vaultFolderResources,
+  vaultResourceFingerprint,
   type VaultIndex,
+  type VaultProjectionNode,
   type VaultResource,
   type VaultResourceKind,
   type VaultSourceRef,
@@ -12,6 +20,7 @@ import {
 export interface VaultResourceFingerprint {
   size: number;
   mtime: number;
+  fileId?: string;
 }
 
 /**
@@ -22,7 +31,10 @@ export interface ResourceReference extends VaultSourceRef {
   provider: 'vault';
   version: 1;
   fingerprint?: VaultResourceFingerprint;
+  excerpt?: MarkdownExcerpt;
+  excerptVault?: string;
 }
+export type MarkdownExcerptReference = ResourceReference & { kind: 'markdown'; excerpt: MarkdownExcerpt; excerptVault: string };
 
 export type ResourceReferenceStatus = 'ok' | 'broken';
 
@@ -67,7 +79,7 @@ const resourceMatchesKind = (resource: VaultResource, kind: VaultResourceKind): 
   resource.kind === kind;
 
 const folderPaths = (index: VaultIndex): string[] => {
-  const values = new Set<string>(['']);
+  const values = new Set<string>(['', ...(index.directories || []).map(normalizeVaultPath)]);
   for (const resource of allResources(index)) {
     const parts = normalizeVaultPath(resource.path).split('/').filter(Boolean);
     for (let depth = 1; depth < parts.length; depth++) values.add(parts.slice(0, depth).join('/'));
@@ -77,37 +89,35 @@ const folderPaths = (index: VaultIndex): string[] => {
 
 const unique = <T>(values: T[]): T | null => values.length === 1 ? values[0] : null;
 
-function resolveMovedResource(index: VaultIndex, reference: ResourceReference): VaultResource | null {
+function resolveMovedResource(index: VaultIndex, reference: Pick<ResourceReference,
+  'path' | 'kind' | 'fingerprint' | 'excerpt' | 'displayLabel'>): VaultResource | null {
   const resources = allResources(index).filter(resource => resourceMatchesKind(resource, reference.kind));
   const exact = resources.find(resource => normalizeVaultPath(resource.path) === normalizeVaultPath(reference.path));
+  const fingerprint = reference.fingerprint;
+  if (fingerprint?.fileId) {
+    if (exact?.fileId === fingerprint.fileId) return exact;
+    // A rename can leave a different note at the original path. An atomic save
+    // can also replace the inode while keeping the note at its only known path.
+    const sameFile = resources.filter(resource => resource.fileId === fingerprint.fileId);
+    if (sameFile.length) return unique(sameFile);
+    if (!exact && resources.some(resource => resource.fileId)) return null;
+  }
   if (exact) return exact;
 
-  const fingerprint = reference.fingerprint;
-  if (fingerprint) {
-    const fingerprintMatch = unique(resources.filter(resource =>
+  // An excerpt has a separate text/context verification path. Ordinary file references
+  // must not silently rebind using metadata, title or name alone.
+  if (reference.excerpt && fingerprint) {
+    return unique(resources.filter(resource =>
       resource.size === fingerprint.size && resource.mtime === fingerprint.mtime));
-    if (fingerprintMatch) return fingerprintMatch;
   }
-
-  const oldName = normalizeVaultPath(reference.path).split('/').pop()?.toLocaleLowerCase('zh-CN');
-  if (oldName) {
-    const nameMatch = unique(resources.filter(resource => resource.name.toLocaleLowerCase('zh-CN') === oldName));
-    if (nameMatch) return nameMatch;
-  }
-
-  const oldLabel = reference.displayLabel?.trim().toLocaleLowerCase('zh-CN');
-  return oldLabel
-    ? unique(resources.filter(resource => resourceLabel(resource).toLocaleLowerCase('zh-CN') === oldLabel))
-    : null;
+  return null;
 }
 
 function resolveMovedFolder(index: VaultIndex, reference: ResourceReference): string | null {
   const normalized = normalizeVaultPath(reference.path).replace(/\/$/, '');
   const folders = folderPaths(index);
   if (folders.includes(normalized)) return normalized;
-  const oldName = normalized.split('/').pop()?.toLocaleLowerCase('zh-CN');
-  if (!oldName) return folders.includes('') ? '' : null;
-  return unique(folders.filter(folder => folder.split('/').pop()?.toLocaleLowerCase('zh-CN') === oldName));
+  return null;
 }
 
 export function createVaultResourceReference(
@@ -129,8 +139,26 @@ export function createVaultResourceReference(
     ...(source.block ? { block: source.block } : {}),
     ...(Number.isFinite(source.line) ? { line: source.line } : {}),
     displayLabel: source.displayLabel || (resource ? resourceLabel(resource) : referenceLabel(source)),
-    ...(resource ? { fingerprint: { size: resource.size, mtime: resource.mtime } } : {}),
+    ...(resource ? { fingerprint: vaultResourceFingerprint(resource) } : {}),
   };
+}
+
+export function createVaultExcerptReference(path: string, index: VaultIndex, excerpt: MarkdownExcerpt): MarkdownExcerptReference {
+  return {
+    ...createVaultResourceReference({
+      path, kind: 'markdown', heading: excerpt.heading, headingPath: excerpt.headingPath, line: excerpt.line,
+    }, index),
+    kind: 'markdown',
+    excerpt,
+    excerptVault: markdownExcerptVaultKey(index.rootPath),
+  };
+}
+
+/** Excerpts only follow the original path or a unique file fingerprint in the same Vault. */
+export function resolveVaultExcerptNote(index: VaultIndex, vaultKey: string,
+  location: Pick<MarkdownExcerptReference, 'path' | 'fingerprint' | 'excerpt'>): VaultResource | null {
+  if (!index.isObsidianVault || markdownExcerptVaultKey(index.rootPath) !== vaultKey) return null;
+  return resolveMovedResource(index, { ...location, kind: 'markdown' });
 }
 
 export function resourceReferenceForPath(
@@ -151,6 +179,58 @@ export function resourceReferenceForPath(
     kind: resource.kind,
     displayLabel: resourceLabel(resource),
   }, index);
+}
+
+/** A backup pointer is inert until explicitly associated with this Vault. */
+export function pendingVaultReference(node: any): VaultSourceRef | null {
+  const reference = node?.backupReferences?.vault?.resourceRef ?? node?.backupReferences?.vault?.sourceRef;
+  if (!reference || reference.excerpt || typeof reference.path !== 'string' || !['folder', 'markdown', 'graph', 'image', 'audio', 'video', 'pdf'].includes(reference.kind)) return null;
+  return reference;
+}
+
+export interface ResourceRelinkTarget { path: string; label: string; excerpt?: string; }
+
+export function resourceRelinkTargets(index: VaultIndex, reference: VaultSourceRef): ResourceRelinkTarget[] {
+  if (reference.kind === 'folder') return folderPaths(index).map(path => ({ path, label: path || index.name }));
+  const oldName = normalizeVaultPath(reference.path).split('/').pop()?.toLocaleLowerCase('zh-CN');
+  const oldLabel = reference.displayLabel?.toLocaleLowerCase('zh-CN');
+  const resources = allResources(index).filter(resource => resource.kind === reference.kind);
+  const score = (resource: VaultResource) => Number(resource.path === reference.path) * 4
+    + Number(resource.name.toLocaleLowerCase('zh-CN') === oldName) * 2
+    + Number(resourceLabel(resource).toLocaleLowerCase('zh-CN') === oldLabel);
+  return resources.sort((a, b) => score(b) - score(a) || a.path.localeCompare(b.path))
+    .map(resource => ({ path: resource.path, label: resourceLabel(resource), excerpt: resource.excerpt }));
+}
+
+/** Only an explicit, current-index target may change the persisted pointer.
+ * A new document is linked as a whole: an old section/block is not guessed. */
+export function prepareVaultReferenceEdit(node: any, index: VaultIndex, path: string): ReferenceEditPreparation {
+  const original = isResourceReferenceNode(node) ? node.resourceRef : pendingVaultReference(node);
+  if (!original || ('excerpt' in original && original.excerpt)) return { status: 'incompatible' };
+  if (!resourceRelinkTargets(index, original).some(target => target.path === path)) return { status: 'missing' };
+  const target = resourceReferenceForPath(index, path, original.kind);
+  if (!target) return { status: 'missing' };
+  return { status: 'ready', apply() {
+    node.resourceRef = target;
+    delete node.sourceRef;
+    delete node._resourceReferencePreview;
+    delete node._resourceReferenceStatus;
+    if (node.backupReferences?.vault) {
+      const remaining = { ...node.backupReferences };
+      delete remaining.vault;
+      if (Object.keys(remaining).length) node.backupReferences = remaining;
+      else delete node.backupReferences;
+    }
+    reconcileGraphResourceReferences({ nodes: [node], edges: [], groups: [] }, index);
+  } };
+}
+
+/** Compatibility for synchronous model callers; UI transactions use the prepared edit. */
+export function relinkVaultReference(node: any, index: VaultIndex, path: string): boolean {
+  const prepared = prepareVaultReferenceEdit(node, index, path);
+  if (prepared.status !== 'ready') return false;
+  prepared.apply();
+  return true;
 }
 
 export function createResourceReferenceNode(
@@ -193,6 +273,11 @@ export function reconcileGraphResourceReferences(
     if (!isResourceReferenceNode(node)) continue;
     report.checked += 1;
     const reference = node.resourceRef;
+    if (reference.excerptVault && reference.excerptVault !== markdownExcerptVaultKey(index.rootPath)) {
+      node._resourceReferenceStatus = 'broken';
+      report.broken += 1;
+      continue;
+    }
     if (isResourceReferenceLoadingPreview(node._resourceReferencePreview)) {
       delete node._resourceReferencePreview;
     }
@@ -210,6 +295,7 @@ export function reconcileGraphResourceReferences(
       const folder = resolveMovedFolder(index, reference);
       if (folder === null) {
         node._resourceReferenceStatus = 'broken';
+        delete node._resourceReferencePreview;
         report.broken += 1;
         continue;
       }
@@ -224,18 +310,23 @@ export function reconcileGraphResourceReferences(
     const resource = resolveMovedResource(index, reference);
     if (!resource) {
       node._resourceReferenceStatus = 'broken';
+      if (!reference.excerpt) {
+        delete node._resourceReferencePreview;
+        delete node.mediaUrl;
+        delete node.mediaType;
+      }
       report.broken += 1;
       continue;
     }
     reference.path = normalizeVaultPath(resource.path);
     reference.displayLabel = resourceLabel(resource);
-    reference.fingerprint = { size: resource.size, mtime: resource.mtime };
+    reference.fingerprint = vaultResourceFingerprint(resource);
     node._resourceReferenceStatus = 'ok';
     if (reference.path !== previousPath) report.repaired += 1;
-    if (!node.label || node.label === previousLabel) node.label = reference.displayLabel;
+    if (!node.label || (!reference.excerpt && node.label === previousLabel)) node.label = reference.displayLabel;
     if (resource.kind === 'image' || resource.kind === 'audio' || resource.kind === 'video' || resource.kind === 'pdf') {
       node.mediaType = resource.kind;
-      node.mediaUrl = joinVaultPath(absoluteRootPath, resource.path);
+      node.mediaUrl = resource.mediaUrl || joinVaultPath(absoluteRootPath, resource.path);
     }
   }
   return report;
@@ -281,21 +372,16 @@ export function resourceReferencePreviewMarkdown(
 /** Select a referenced Markdown section without changing the source document. */
 export function markdownSectionForResourceReference(
   markdown: string,
-  reference: Pick<ResourceReference, 'heading' | 'block' | 'line'>,
+  reference: Pick<ResourceReference, 'heading' | 'headingPath' | 'block' | 'line'>,
 ): string {
-  if (!reference.heading && !reference.block && !reference.line) return markdown;
-  const lines = markdown.split(/\r?\n/);
+  if (!reference.heading && !reference.headingPath && !reference.block && !reference.line) return markdown;
+  const lines = markdown.split(/\r\n|\r|\n/);
   if (lines.length === 0) return '';
   if (reference.block) {
-    const escaped = String(reference.block).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const blockPattern = new RegExp(`(?:^|\\s)\\^${escaped}\\s*$`);
-    const blockLine = lines.findIndex(line => blockPattern.test(line));
-    if (blockLine >= 0) {
-      let start = blockLine;
-      if (lines[blockLine].trim() === `^${reference.block}`) start = Math.max(0, blockLine - 1);
-      while (start > 0 && lines[start - 1].trim() && !/^\s{0,3}#{1,6}\s+/.test(lines[start - 1])) start--;
-      const selected = lines.slice(start, blockLine + 1).join('\n')
-        .replace(new RegExp(`\\s*\\^${escaped}\\s*$`), '')
+    const block = findObsidianBlock(markdown, reference.block, reference.line);
+    if (block) {
+      const selected = lines.slice(block.startLine - 1, block.line).join('\n')
+        .replace(new RegExp(`\\s*\\^${block.id}\\s*$`), '')
         .trim();
       if (selected) return selected;
     }
@@ -303,12 +389,9 @@ export function markdownSectionForResourceReference(
   let start = Number.isFinite(reference.line)
     ? Math.max(0, Math.min(lines.length - 1, Number(reference.line) - 1))
     : -1;
-  if (start < 0 && reference.heading) {
-    const wanted = compactLine(reference.heading.split('#').filter(Boolean).pop() || reference.heading).toLocaleLowerCase('zh-CN');
-    start = lines.findIndex(line => {
-      const match = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
-      return compactLine(match?.[1]).toLocaleLowerCase('zh-CN') === wanted;
-    });
+  if (start < 0 && (reference.heading || reference.headingPath)) {
+    const section = findMarkdownSection(parseMarkdownSections(markdown), reference);
+    if (section) start = section.line - 1;
   }
   if (start < 0) return markdown;
   const headingMatch = lines[start]?.match(/^\s{0,3}(#{1,6})\s+/);
@@ -322,10 +405,18 @@ export function markdownSectionForResourceReference(
   return lines.slice(start, end).join('\n');
 }
 
+export function markdownForVaultReferencePreview(markdown: string,
+  reference: Pick<ResourceReference, 'path' | 'heading' | 'headingPath' | 'block' | 'line'>,
+  node?: VaultProjectionNode): string {
+  if (reference.line === 1 && !reference.heading && !reference.headingPath && !reference.block
+    && isVaultMarkdownDocumentRoot(node, reference.path)) return markdown;
+  return markdownSectionForResourceReference(markdown, reference);
+}
+
 /** Plain, compact text for a card face. Links and source paths are deliberately omitted. */
 export function markdownResourceReferenceExcerpt(
   markdown: string,
-  reference: Pick<ResourceReference, 'heading' | 'block' | 'line'> = {},
+  reference: Pick<ResourceReference, 'heading' | 'headingPath' | 'block' | 'line'> = {},
   limit = 260,
 ): string {
   let text = markdownSectionForResourceReference(String(markdown || ''), reference)
@@ -355,6 +446,7 @@ export function resourceReferenceCardFallback(
   reference: ResourceReference,
   index: VaultIndex,
 ): string {
+  if (reference.excerpt) return markdownResourceReferenceExcerpt(reference.excerpt.text) || compactLine(reference.excerpt.text);
   if (reference.kind === 'folder') {
     const children = vaultFolderResources(index, reference.path);
     if (children.length === 0) return '空文件夹';

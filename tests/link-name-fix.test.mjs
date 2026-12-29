@@ -27,7 +27,7 @@ test('inline node name edits update the owning graph and simulation with one und
   assert.match(main, /const createPaneNodeTextChange = [\s\S]*?saveUndo: \(\) => runtime\.undoManager\.pushSnapshot\(destination\)[\s\S]*?simulated\[field\] = node\[field\][\s\S]*?editor\.update\(field, value\)/);
   assert.match(main, /const beginNodeTitleEditForPane = [\s\S]*?createPaneNodeTextChange\(pane, id, 'label'\)/);
   assert.match(edit, /bindNodeTextInput\(nNote, 'note', nodeTextEditor\)/);
-  assert.match(edit, /const fillNode = \(id: string\) => \{\s*propertyEdit = null;\s*nodeTextEditor\.end\(\);/);
+  assert.match(edit, /const fillNode = \(id: string[^\n]*\) => \{\s*propertyEdit = null;\s*nodeTextEditor\.end\(\);/);
   assert.match(main, /clearLinkMode: \(\) => finishLinkMode\(\),\s*saveUndo,/);
 });
 

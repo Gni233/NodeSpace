@@ -12,11 +12,14 @@ const compile = source => ts.transpileModule(source, {
 const url = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 const read = file => readFile(new URL(`../src/${file}`, import.meta.url), 'utf8');
 const radius = await import(nodeRadiusModuleUrl);
+const { COMPACT_FORMULA_TITLE_GAP, semanticTitleFontSize } = radius;
 const { computeSemanticLayout, stabilizeSemanticLayout, semanticGraphSignature, SemanticLayoutController } =
   await import(url(compile(inlineNodeRadiusModule(await read('layouts/semantic.ts')))));
 const groupUrl = url(compile(await read('group-membership.ts')));
+const hierarchyMotionUrl = url(compile(await read('hierarchy-motion.ts')));
 const { nodeContainsPoint } = await import(url(compile(inlineNodeRadiusModule(await read('geometry/hit.ts'))
-  .replace("'../group-membership'", `'${groupUrl}'`))));
+  .replace("'../group-membership'", `'${groupUrl}'`)
+  .replace("'../hierarchy-motion'", `'${hierarchyMotionUrl}'`))));
 
 function actualFunction(source, name, context) {
   const file = ts.createSourceFile('source.ts', source, ts.ScriptTarget.ES2022, true);
@@ -27,11 +30,12 @@ function actualFunction(source, name, context) {
 const boundaryDistance = actualFunction(await read('pixi-edges.ts'), 'boundaryDistance', radius);
 const nodePaintSource = await read('pixi-nodes.ts');
 const fitCompactNodeTitle = actualFunction(nodePaintSource, 'fitCompactNodeTitle', {});
-const applyHierarchyNodeTransform = actualFunction(nodePaintSource, 'applyHierarchyNodeTransform', {});
+const { hierarchyNodeAppearance } = await import(hierarchyMotionUrl);
+const applyHierarchyNodeTransform = actualFunction(nodePaintSource, 'applyHierarchyNodeTransform', { hierarchyNodeAppearance });
 const paint = actualFunction(nodePaintSource, 'applyNodeVisual', {
-  window: {}, applyHierarchyNodeTransform,
+  window: {}, applyHierarchyNodeTransform, COMPACT_FORMULA_TITLE_GAP, semanticTitleFontSize,
   updateSemanticViewportDetails() {}, fitCompactNodeTitle, readFontFamily: () => 'system-ui',
-  CanvasTextMetrics: { measureText: (text, style) => ({ width: Array.from(text).length * style.fontSize }) },
+  measureCompactTitleLine: style => text => Array.from(text).length * style.fontSize,
 });
 
 test('compact titles use measured width and disclose a bounded second line only for selection', () => {
@@ -49,12 +53,12 @@ test('compact titles use measured width and disclose a bounded second line only 
 test('pane fonts stay local to titles, measurement caches, and reused card paragraphs', () => {
   const measuredFonts = [];
   const render = actualFunction(nodePaintSource, 'applyNodeVisual', {
-    window: {}, applyHierarchyNodeTransform,
+    window: {}, applyHierarchyNodeTransform, COMPACT_FORMULA_TITLE_GAP, semanticTitleFontSize,
     updateSemanticViewportDetails() {}, fitCompactNodeTitle, readFontFamily: () => 'global-fallback',
-    CanvasTextMetrics: { measureText: (text, style) => {
+    measureCompactTitleLine: style => text => {
       measuredFonts.push(style.fontFamily);
-      return { width: Array.from(text).length * (style.fontFamily === 'wide-serif' ? 15 : 7) };
-    } },
+      return Array.from(text).length * (style.fontFamily === 'wide-serif' ? 15 : 7);
+    },
   });
   const vector = () => ({ x: 1, y: 1, set(x, y = x) { this.x = x; this.y = y; } });
   const makeSprite = () => {
@@ -169,4 +173,18 @@ test('reading cards retain rectangular hit and connection boundaries', () => {
   assert.equal(boundaryDistance(card, 0, 1), 50);
   assert.equal(nodeContainsPoint(card, 99, 49), true);
   assert.equal(nodeContainsPoint(card, 101, 0), false);
+});
+
+test('emerging circles and cards accept hits only inside their animated footprint', () => {
+  for (const card of [undefined, { form: 'node', width: 100, height: 100, nodeRadius: 42 },
+    { form: 'card', width: 84, height: 84 }]) {
+    const node = { x: 0, y: 0, radius: 42, _semanticCard: card };
+    const marker = progress => ({ startTime: performance.now() - progress * 10_000, duration: 10_000 });
+    assert.equal(nodeContainsPoint({ ...node, _expandAnim: marker(-0.1) }, 0, 0, 8), false);
+    const emerging = { ...node, _expandAnim: marker(0.2) };
+    assert.equal(nodeContainsPoint(emerging, 22, 0, 8), true);
+    assert.equal(nodeContainsPoint(emerging, 34, 0, 8), false);
+    assert.equal(nodeContainsPoint({ ...node, _collapseAnim: marker(0.8) }, 0, 0, 8), false);
+    assert.equal(nodeContainsPoint(node, 34, 0, 8), true);
+  }
 });

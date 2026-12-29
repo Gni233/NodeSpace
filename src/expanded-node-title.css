@@ -1,0 +1,33 @@
+.ns-expanded-node-title {
+  position: absolute;
+  box-sizing: border-box;
+  padding: 3px 7px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ns-expanded-title-paper, var(--fg-bg)) 93%, transparent);
+  line-height: 1.34;
+  pointer-events: none;
+}
+
+.ns-expanded-node-title-text {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ns-expanded-node-title .katex {
+  display: inline-block;
+  font-size: 1.07em;
+  white-space: nowrap;
+}
+
+.ns-expanded-node-title.is-scrollable {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, currentColor 28%, transparent) transparent;
+  pointer-events: auto;
+  cursor: text;
+}
+
+.ns-expanded-node-title[hidden] { display: none; }

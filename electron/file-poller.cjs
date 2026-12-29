@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { MEDIA_EXTENSIONS, normalizeRelativePath } = require('./vault-service.cjs');
+const { MEDIA_EXTENSIONS, normalizeRelativePath, sameFileVersion } = require('./vault-service.cjs');
 
 const keyFor = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
 const within = (root, file) => root === file || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
@@ -18,7 +18,8 @@ function createFilePoller({ getRoots, onChange, isWriting = () => false, io = fs
 
   const remember = (file, stat) => {
     if (stopped) return;
-    metadata.set(keyFor(file), { file: path.resolve(file), mtimeMs: stat.mtimeMs, size: stat.size });
+    const { dev, ino, size, mtimeMs, ctimeMs, mode } = stat;
+    metadata.set(keyFor(file), { file: path.resolve(file), dev, ino, size, mtimeMs, ctimeMs, mode });
   };
 
   const scan = async () => {
@@ -66,7 +67,7 @@ function createFilePoller({ getRoots, onChange, isWriting = () => false, io = fs
             seen.add(key); stats.files++;
             // An app save may finish while the older stat request is in flight.
             if (metadata.get(key) !== before) return;
-            const changed = !before || before.mtimeMs !== stat.mtimeMs || before.size !== stat.size;
+            const changed = !before || !sameFileVersion(before, stat);
             if (!changed || primed.has(rootKey) && isWriting()) return;
             remember(file, stat);
             if (primed.has(rootKey)) notify(file, before ? 'modified' : 'created');

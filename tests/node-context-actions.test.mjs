@@ -37,3 +37,12 @@ test('media nodes foreground their available player command and retain the edito
   assert.equal(remaining[0], edit);
   assert.equal(remaining[1].disabled, true);
 });
+
+test('a projected link promotes its existing enter action while a broken link stays unavailable', () => {
+  const source = { label: '由 Vault 原文生成', disabled: true };
+  const enter = command('进入引用');
+  assert.deepEqual(nodeContextActions([enter, source]), {
+    commands: [{ icon: 'open', item: enter }], remaining: [source],
+  });
+  assert.deepEqual(nodeContextActions([source]), { commands: [], remaining: [source] });
+});

@@ -26,32 +26,48 @@ export function createWindowControls(api: DesktopWindow): HTMLElement {
     button.title = api.dragWindow ? `${label} · 拖动可移动窗口` : label;
     button.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="${path}"/></svg>`;
   };
-  const addButton = (label: string, path: string, action: () => void) => {
+  const addButton = (label: string, path: string, action: () => void, keepTitleFocus = false) => {
     const button = document.createElement('button');
     button.type = 'button';
     setIcon(button, label, path);
-    let press: { id: number; x: number; y: number; dragged: boolean } | null = null;
+    let press: { id: number; x: number; y: number; lastMove?: { x: number; y: number } } | null = null;
     let ignoreClick = false;
+    button.addEventListener('mousedown', event => {
+      if (event.button !== 0) return;
+      const active = document.activeElement;
+      if (active?.matches('.ns-md-editor .ns-md-editor-textarea, .ns-md-editor [contenteditable="true"]')
+        || (keepTitleFocus && active?.matches('.fg-inline-node-title'))) event.preventDefault();
+    });
     button.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !event.isPrimary || !api.dragWindow) return;
       ignoreClick = false;
-      press = { id: event.pointerId, x: event.screenX, y: event.screenY, dragged: false };
+      press = { id: event.pointerId, x: event.screenX, y: event.screenY };
       button.setPointerCapture(event.pointerId);
       api.dragWindow('start');
     });
-    button.addEventListener('pointermove', event => {
-      if (!press || press.id !== event.pointerId) return;
-      if (!press.dragged && Math.hypot(event.screenX - press.x, event.screenY - press.y) < 6) return;
-      press.dragged = true;
+    const moveDrag = ({ pointerId, screenX: x, screenY: y }: PointerEvent) => {
+      if (!press || press.id !== pointerId) return;
+      if (press.lastMove) {
+        if (press.lastMove.x === x && press.lastMove.y === y) return;
+      } else {
+        if (Math.hypot(x - press.x, y - press.y) < 6) return;
+        controls.classList.add('is-dragging');
+      }
+      press.lastMove = { x, y };
       api.dragWindow?.('move');
-    });
+    };
+    button.addEventListener('pointermove', moveDrag);
     const finishDrag = (event: PointerEvent) => {
       if (!press || press.id !== event.pointerId) return;
-      ignoreClick = press.dragged;
+      ignoreClick = Boolean(press.lastMove);
       press = null;
+      controls.classList.toggle('is-dragging', false);
       api.dragWindow?.('end');
     };
-    button.addEventListener('pointerup', finishDrag);
+    button.addEventListener('pointerup', event => {
+      moveDrag(event);
+      finishDrag(event);
+    });
     button.addEventListener('pointercancel', finishDrag);
     button.addEventListener('lostpointercapture', finishDrag);
     button.addEventListener('click', event => {
@@ -66,8 +82,8 @@ export function createWindowControls(api: DesktopWindow): HTMLElement {
     return button;
   };
 
-  addButton('最小化', minimizeIcon, () => api.minimizeWindow());
-  const maximize = addButton('最大化', maximizeIcon, () => api.maximizeWindow());
+  addButton('最小化', minimizeIcon, () => api.minimizeWindow(), true);
+  const maximize = addButton('最大化', maximizeIcon, () => api.maximizeWindow(), true);
   addButton('关闭窗口', closeIcon, () => api.closeWindow()).classList.add('fg-window-close');
 
   const updateMaximized = (value: boolean) => setIcon(maximize, value ? '还原窗口' : '最大化', value ? restoreIcon : maximizeIcon);

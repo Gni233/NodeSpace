@@ -6,7 +6,8 @@ const ts = createRequire(import.meta.url)('typescript');
 const source = (await readFile(new URL('../src/ui-sidebar.ts', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '').replace(/export /g, '');
 const wheelSource = (await readFile(new URL('../src/ui-contextmenu.ts', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '').replace(/export /g, '');
 const orderSource = (await readFile(new URL('../src/context-wheel-order.ts', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '').replace(/export /g, '');
-const code = ts.transpileModule(`${orderSource}\n${wheelSource}\n${source}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText.replace('export {};', '');
+const scrollSource = (await readFile(new URL('../src/file-tree-scroll.ts', import.meta.url), 'utf8')).replace(/export /g, '');
+const code = ts.transpileModule(`${orderSource}\n${wheelSource}\n${scrollSource}\n${source}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText.replace('export {};', '');
 function fixture({ docked = false, writableVault = false } = {}) {
   class Target {
     listeners = new Map();
@@ -19,6 +20,7 @@ function fixture({ docked = false, writableVault = false } = {}) {
     }
   }
   const document = new Target(); document.activeElement = null;
+  const rowRects = new Map();
   class Element extends Target {
     constructor(tag) {
       super(); this.tagName = tag.toUpperCase();
@@ -41,7 +43,7 @@ function fixture({ docked = false, writableVault = false } = {}) {
     contains(el) { return this === el || this.children.some(child => child.contains(el)); }
     focus() { document.activeElement = this; }
     click() { this.dispatchEvent({ type: 'click' }); }
-    getBoundingClientRect() { return { left: 10, top: 30, bottom: 60, width: 200, height: 30 }; }
+    getBoundingClientRect() { return rowRects.get(this.dataset.navigationKey) ?? { left: 10, top: 30, bottom: 60, width: 200, height: 30 }; }
   }
   document.createElement = tag => new Element(tag); document.body = new Element('body');
   const window = new Target(); window.innerWidth = 1000; window.innerHeight = 800;
@@ -56,7 +58,7 @@ function fixture({ docked = false, writableVault = false } = {}) {
   const api = create(document.body, callbacks, dock);
   const row = key => api.sidebar.querySelectorAll('[data-navigation-key]').find(item => item.dataset.navigationKey === key);
   const key = (value, extra = {}) => document.activeElement.dispatchEvent({ type: 'keydown', key: value, ...extra });
-  return { api, document, calls, row, key, dock };
+  return { api, document, calls, row, key, dock, rowRects };
 }
 const tree = [{ name: 'Notes', kind: 'directory', children: [{ name: 'A.json', kind: 'file', children: [] }, { name: 'B.json', kind: 'file', children: [] }] }, { name: 'C.json', kind: 'file', children: [] }];
 
@@ -118,6 +120,43 @@ test('Vault sources expose read-only navigation and retain focus across resource
   note.click(); assert.equal(f.document.activeElement, f.row('vault-resource:Ideas/Note.md')); assert.equal(f.document.activeElement.getAttribute('aria-current'), 'page');
   f.api.updateVaultIndex(index); assert.equal(f.document.activeElement, f.row('vault-resource:Ideas/Note.md'));
   assert.deepEqual(f.calls, [['onSelectVaultResource', 'Ideas/Note.md']]); assert.deepEqual(index, before);
+});
+
+test('opening the tree reveals only the current Vault path and keeps manual scrolling on refresh', () => {
+  const f = fixture({ docked: true });
+  const dockButton = f.dock.querySelector('.fg-shell-control');
+  const path = 'Ideas/Current/Note.md';
+  const other = 'Ideas/Archive/Note.md';
+  const resource = path => ({ path, name: 'Note.md', title: 'Note', kind: 'markdown', headingCount: 2 });
+  const index = { name: 'My Vault', rootPath: 'D:/Notes', isObsidianVault: true, notes: [resource(path), resource(other)], attachments: [] };
+  f.api.updateVaultIndex(index);
+  f.api.syncActiveFile('vault:' + path);
+  assert.equal(f.row('vault-resource:' + path), undefined);
+  const viewport = f.api.sidebar.querySelector('.fg-sidebar-content');
+  Object.assign(viewport, { clientHeight: 100, clientTop: 1, scrollTop: 0 });
+  f.rowRects.set('vault-resource:' + path, { top: 420, bottom: 450 });
+
+  dockButton.click();
+  assert.equal(f.row('vault-dir:notes:Ideas').getAttribute('aria-expanded'), 'true');
+  assert.equal(f.row('vault-dir:notes:Ideas/Current').getAttribute('aria-expanded'), 'true');
+  assert.equal(f.row('vault-dir:notes:Ideas/Archive').getAttribute('aria-expanded'), 'false');
+  assert.equal(f.row('vault-resource:' + path).getAttribute('aria-current'), 'page');
+  assert.equal(viewport.scrollTop, 319);
+
+  viewport.scrollTop = 100;
+  f.api.updateVaultIndex(index);
+  assert.equal(viewport.scrollTop, 100);
+
+  viewport.scrollTop = 200;
+  f.rowRects.set('vault-resource:' + path, { top: 12, bottom: 42 });
+  dockButton.click();
+  dockButton.click();
+  assert.equal(viewport.scrollTop, 151);
+  f.row('vault-dir:notes:Ideas/Current').click();
+  assert.equal(f.row('vault-dir:notes:Ideas/Current').getAttribute('aria-expanded'), 'false');
+  f.row('vault-dir:notes:Ideas/Current').focus();
+  f.key('Escape');
+  assert.equal(f.document.activeElement, dockButton);
 });
 
 test('a desktop Vault note has a direct keyboard action to edit the original Markdown', () => {

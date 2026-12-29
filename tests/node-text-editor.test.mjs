@@ -20,6 +20,9 @@ const undoSource = (await readFile(new URL('../src/undo-redo.ts', import.meta.ur
 const { UndoManager } = await import(url(compile(undoSource)));
 const { getConfiguredNodeRadius } = await import(nodeRadiusModuleUrl);
 const { setGraphColorOverride } = await import(url(compile(await readFile(new URL('../src/utils/color.ts', import.meta.url), 'utf8'))));
+const { MIN_NODE_NOTE_PREVIEW_HEIGHT, NODE_NOTE_PREVIEW_INSET } = await import(url(compile(
+  await readFile(new URL('../src/node-note-preview-geometry.ts', import.meta.url), 'utf8'),
+)));
 
 class TextInput extends EventTarget {
   value = '';
@@ -34,6 +37,112 @@ class TextInput extends EventTarget {
   }
   type(value) { this.value = value; this.send('input'); }
 }
+
+async function inlineTitleFixture() {
+  const source = (await readFile(new URL('../src/inline-node-title.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
+  const bounds = { left: 0, top: 0, right: 390, bottom: 640 };
+  const input = Object.assign(new TextInput(), { style: {}, setAttribute() {}, setSelectionRange() {} });
+  const host = Object.assign(new EventTarget(), { append() {}, getBoundingClientRect: () => bounds });
+  const tasks = [];
+  const document = { createElement: () => input };
+  const editor = new Function('document', 'window', 'Z_TOOLTIP', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout',
+    `${compile(source)}\nreturn createInlineNodeTitleEditor;`)(document, { innerWidth: 390, innerHeight: 640 }, 70,
+    () => 1, () => {}, callback => tasks.push(callback))(host);
+  const commits = [];
+  const label = String.raw`斜率 $\frac{dy}{dx}$`;
+  assert.equal(editor.begin({ label, selectContents: false, fontFamily: 'sans-serif', restoreTitle() {},
+    anchor: () => ({ x: 90, y: 160, width: 130, height: 24, fontSize: 18, startAligned: false, canvas: bounds }),
+    commit: value => commits.push(value) }), true);
+  return { editor, host, input, commits, label, tasks };
+}
+
+test('an inline title ending composition during blur saves only the previously confirmed text', async () => {
+  const { editor, host, input, commits, label } = await inlineTitleFixture();
+  const confirmed = `${label} 已确认`;
+  input.value = confirmed;
+  input.send('input');
+  input.send('compositionstart');
+  input.value = `${confirmed}weiquerending`;
+  input.send('input', { isComposing: true });
+  const key = input.send('keydown', { key: 'Enter', isComposing: true, keyCode: 229 });
+  assert.equal(key.defaultPrevented, false);
+  assert.equal(editor.isActive(), true);
+  assert.deepEqual(commits, []);
+
+  host.dispatchEvent(new Event('pointerdown'));
+  input.send('compositionend', { data: 'weiquerending' });
+  input.blur();
+  assert.deepEqual(commits, [confirmed]);
+  assert.equal(editor.isActive(), false);
+});
+
+test('a separately confirmed composition survives the immediately following click or keyboard action', async () => {
+  for (const next of ['pointer', 'tab', 'task', 'Enter', 'Escape']) {
+    const { editor, host, input, commits, label, tasks } = await inlineTitleFixture();
+    input.send('compositionstart');
+    const confirmed = `${label} 中文`;
+    input.value = confirmed;
+    input.send('compositionend', { data: '中文' });
+    if (next === 'pointer') host.dispatchEvent(new Event('pointerdown'));
+    else if (next === 'task') tasks.shift()();
+    else input.send('keydown', { key: next === 'tab' ? 'Tab' : next });
+    input.blur();
+    assert.deepEqual(commits, next === 'Escape' ? [] : [confirmed], next);
+    assert.equal(editor.isActive(), false);
+  }
+});
+
+test('an inline relation saves confirmed text on focus changes and preserves clear and cancel', async () => {
+  const [title, caption] = await Promise.all(['inline-node-title.ts', 'inline-edge-caption.ts'].map(async name =>
+    (await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '')));
+  const bounds = { left: 0, top: 0, right: 390, bottom: 640 };
+  class Element extends TextInput {
+    children = [];
+    style = {};
+    scrollHeight = 22;
+    append(...children) { this.children.push(...children); }
+    classList = { add() {} };
+    getContext() { return { measureText: text => ({ width: text.length * 16 }) }; }
+    getBoundingClientRect() { return bounds; }
+    setAttribute() {}
+    setSelectionRange() {}
+  }
+  const host = new Element();
+  const document = { createElement: () => new Element(), createElementNS: () => new Element() };
+  const create = new Function('document', 'window', 'Z_TOOLTIP', 'placeEdgeCaption', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout',
+    `${compile(`${title}\n${caption}`)}\nreturn createInlineEdgeCaptionEditor;`)(document, { innerWidth: 390, innerHeight: 640 }, 70,
+    () => ({ left: 80, top: 160 }), () => 1, () => {}, () => {});
+  const editor = create(host);
+  const [, input] = host.children;
+  const values = [], focus = [];
+  const session = value => ({ value, progress: 0.5, anchor: () => ({ canvas: bounds, samples: [], font: 'sans-serif', fontSize: 16 }),
+    end: text => values.push(text), focusCanvas: () => focus.push(true) });
+  assert.equal(editor.begin(session('校准')), true);
+  input.value = '校准 已确认';
+  input.send('compositionstart');
+  input.value += 'weiqueren';
+  input.send('compositionend', { data: 'weiqueren' });
+  input.blur();
+  assert.deepEqual(values, ['校准 已确认']);
+
+  editor.begin(session('校准 已确认'));
+  input.send('compositionstart');
+  input.value += ' 立即确认';
+  input.send('compositionend', { data: '立即确认' });
+  host.send('pointerdown');
+  editor.finish(true);
+  assert.deepEqual(values, ['校准 已确认', '校准 已确认 立即确认']);
+
+  editor.begin(session('校准'));
+  input.value = '';
+  input.send('keydown', { key: 'Enter' });
+  editor.begin(session('校准'));
+  input.value = '放弃';
+  input.send('keydown', { key: 'Escape' });
+  assert.deepEqual(values, ['校准 已确认', '校准 已确认 立即确认', '', undefined]);
+  assert.deepEqual(focus, [true, true]);
+});
 
 function fixture() {
   const graph = { nodes: [{ id: 'a', label: '阳光', note: '', headingLevel: 6 }, { id: 'b', label: '晚风' }], edges: [], groups: [] };
@@ -52,24 +161,36 @@ function fixture() {
   return { state, graph, history, editor, name, note };
 }
 
-test('completing a node note from its touch control flushes the draft and blurs the text field', async () => {
+async function notePreviewFixture() {
   const previewSource = (await readFile(new URL('../src/node-note-preview.ts', import.meta.url), 'utf8'))
     .replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
   class Element extends TextInput {
     children = [];
-    style = {};
+    style = { setProperty() {} };
+    firstChild = {};
+    scrollTop = 0;
+    scrollHeight = 320;
+    clientHeight = 120;
     offsetHeight = 56;
     offsetWidth = 120;
     classList = new Set();
     append(...children) { this.children.push(...children); }
     getBoundingClientRect() { return { left: 0, top: 0, right: 360, bottom: 420 }; }
     setAttribute() {}
-    setSelectionRange() {}
+    setSelectionRange(start, end) { this.selection = [start, end]; }
   }
   const host = new Element();
   const document = { createElement() { const element = new Element(); element.classList.remove = key => element.classList.delete(key); element.classList.toggle = () => {}; return element; } };
-  const create = new Function('document', 'bindNodeTextInput', 'Z_TOOLTIP', `${compile(previewSource)}\nreturn createNodeNotePreview;`)(document, bindNodeTextInput, 70);
+  const create = new Function('document', 'bindNodeTextInput', 'Z_TOOLTIP',
+    'MIN_NODE_NOTE_PREVIEW_HEIGHT', 'NODE_NOTE_PREVIEW_INSET', `${compile(previewSource)}\nreturn createNodeNotePreview;`)(
+    document, bindNodeTextInput, 70, MIN_NODE_NOTE_PREVIEW_HEIGHT, NODE_NOTE_PREVIEW_INSET,
+  );
   const note = create(host);
+  return { host, document, note };
+}
+
+test('completing a node note from its touch control flushes the draft and blurs the text field', async () => {
+  const { host, note } = await notePreviewFixture();
   const commits = [];
   assert.equal(note.show('便签', '原文', 150, 180, 8, host.getBoundingClientRect(), () => ({ note: '原文', commit: draft => commits.push(draft) })), true);
   assert.equal(note.edit(), true);
@@ -84,6 +205,30 @@ test('completing a node note from its touch control flushes the draft and blurs 
   assert.deepEqual(commits, ['  新增内容\n']);
   assert.equal(surface.classList.has('is-editing'), false);
   assert.equal(done.hidden, true);
+});
+
+test('an explicit note reader edits at the tapped offset and keeps its reading position after saving', async () => {
+  const { host, document, note } = await notePreviewFixture();
+  const [surface] = host.children;
+  const [, excerpt, input, done, close] = surface.children;
+  let value = '首段\n读到这里\n最后一段';
+  const editor = () => ({ note: value, commit: draft => { value = draft; } });
+  const reader = { halfHeight: 8, dismiss() { assert.fail('Editing should return to the open reader'); } };
+  const show = () => note.show('便签', value, 150, 180, 8, host.getBoundingClientRect(), editor, reader);
+  assert.equal(show(), true);
+  excerpt.scrollTop = 66;
+  document.caretPositionFromPoint = () => ({ offsetNode: excerpt.firstChild, offset: 5 });
+  assert.equal(excerpt.onclick({ detail: 1, clientX: 160, clientY: 210 }), true);
+  assert.deepEqual(input.selection, [5, 5]);
+  assert.ok(input.scrollTop > 0);
+  input.type('首段\n读到这里（补记）\n最后一段');
+  done.onclick();
+  assert.equal(surface.hidden, false);
+  assert.equal(close.hidden, false);
+  assert.equal(excerpt.scrollTop, 66);
+  assert.equal(show(), true);
+  assert.equal(excerpt.textContent, value);
+  assert.equal(excerpt.scrollTop, 66);
 });
 
 test('a continuous note edit saves live and undoes atomically with exact whitespace', () => {
@@ -123,6 +268,34 @@ test('IME candidate confirmation never finishes editing or saves partial phoneti
     input.send('keydown', { key: 'Enter', keyCode: 229 });
     assert.equal(input.blurs, 0);
   }
+});
+
+test('a legacy multiline title survives focus changes until the displayed name is edited', () => {
+  const { state, graph, name, history } = fixture();
+  const original = '第一行\r\n第二行\n第三行';
+  const displayed = '第一行第二行第三行';
+  graph.nodes[0].label = original;
+  name.value = displayed;
+  name.focus();
+  name.send('compositionstart');
+  name.send('compositionend');
+  name.send('keydown', { key: 'Enter' });
+  name.focus();
+  name.value = '界面重绘';
+  name.blur();
+  assert.equal(graph.nodes[0].label, original);
+  assert.deepEqual(state.updates, []);
+  assert.equal(history.canUndo(), false);
+
+  name.value = displayed;
+  name.focus();
+  name.type(`${displayed}追加`);
+  name.blur();
+  assert.equal(graph.nodes[0].label, `${displayed}追加`);
+  assert.deepEqual(state.updates, [['a', 'label']]);
+  assert.equal(history.undo(graph), true);
+  assert.equal(graph.nodes[0].label, original);
+  assert.equal(history.canUndo(), false);
 });
 
 test('Enter creates note paragraphs; Ctrl or Command Enter finishes, and names finish with Enter', () => {

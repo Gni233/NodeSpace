@@ -6,15 +6,18 @@ export const PRESET_COLORS = [
 /** Quiet editing choices; existing graph colors and the general palette stay intact. */
 export const GRAPH_EDITOR_COLORS = ['#A8563E', '#8B7563', '#8B9270', '#5F8A83', '#738899', '#9985A8', '#B38D53', '#BA7F6C'];
 
-/** Old files used black nodes and grey edges as theme placeholders. Explicit
+/** Old files used black and blue nodes and grey edges as theme placeholders. Explicit
  * choices made by the editor carry a marker so those colors remain usable. */
 export function getExplicitGraphColor(item: any, kind: 'node' | 'edge'): string | null {
   let color = typeof item?.color === 'string' ? item.color.trim() : '';
   if (/^#[a-f\d]{3}$/i.test(color)) color = '#' + [...color.slice(1)].map(character => character + character).join('');
   if (!/^#[a-f\d]{6}(?:[a-f\d]{2})?$/i.test(color) || item?.colorMode === 'theme') return null;
   color = color.slice(0, 7);
-  const placeholder = kind === 'node' ? '#000000' : '#BFBFBF';
-  return item?.colorMode === 'custom' || color.toUpperCase() !== placeholder ? color : null;
+  const normalized = color.toUpperCase();
+  const placeholder = kind === 'node'
+    ? normalized === '#000000' || normalized === '#5B8FF9'
+    : normalized === '#BFBFBF';
+  return item?.colorMode === 'custom' || !placeholder ? color : null;
 }
 
 export function setGraphColorOverride(item: any, color: string | null): void {

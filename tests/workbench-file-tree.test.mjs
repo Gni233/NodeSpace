@@ -10,8 +10,10 @@ const compile = source => ts.transpileModule(source, {
 const moduleUrl = source => 'data:text/javascript;base64,' + Buffer.from(compile(source)).toString('base64');
 const menuSource = await readFile(new URL('../src/context-menu-trigger.ts', import.meta.url), 'utf8');
 const menuUrl = moduleUrl(menuSource);
+const scrollSource = await readFile(new URL('../src/file-tree-scroll.ts', import.meta.url), 'utf8');
 const source = (await readFile(new URL('../src/workbench-file-tree.ts', import.meta.url), 'utf8'))
   .replace("import './workbench-file-tree.css';", '')
+  .replace("'./file-tree-scroll'", JSON.stringify(moduleUrl(scrollSource)))
   .replace("'./context-menu-trigger'", JSON.stringify(menuUrl));
 const { createWorkbenchFileTree } = await import(moduleUrl(source));
 
@@ -62,7 +64,16 @@ test('file tree preserves exact space IDs, groups paths, and returns focus after
   const [button] = nestedFolder.children[1].children[0].children;
   assert.equal(outerFolder.children[0].textContent, '课程');
   assert.equal(nestedFolder.children[0].textContent, '章节');
+  assert.equal(outerFolder.open, false);
+  panel.clientTop = 1;
+  panel.clientHeight = 100;
+  panel.scrollTop = 0;
+  panel.getBoundingClientRect = () => ({ top: 20 });
+  button.getBoundingClientRect = () => ({ left: 20, top: 420, bottom: 450 });
+  tree.element.open = true;
+  tree.revealCurrent();
   assert.equal(outerFolder.open && nestedFolder.open, true);
+  assert.equal(panel.scrollTop, 329);
   assert.equal(button.attributes.get('aria-current'), 'page');
   assert.equal(list.children[2].children[0].children[0].textContent, '示例');
   button.fire('click');
@@ -71,14 +82,15 @@ test('file tree preserves exact space IDs, groups paths, and returns focus after
   button.fire('contextmenu', { clientX: 25, clientY: 74, preventDefault() {} });
   assert.deepEqual(menus[0].slice(0, 4), [25, 74, button, first]);
   button.fire('keydown', { key: 'F10', shiftKey: true, preventDefault() {} });
-  assert.deepEqual(menus[1].slice(0, 4), [20, 80, button, first]);
+  assert.deepEqual(menus[1].slice(0, 4), [20, 450, button, first]);
   menus[1][4]();
   assert.deepEqual(opened, [first, first]);
 
-  tree.element.open = true;
+  panel.scrollTop = 95;
   button.focus();
   tree.update([...spaces, { id: '另一张.json', title: '另一张' }], first.id);
   assert.equal(owner.activeElement.title, first.id);
+  assert.equal(panel.scrollTop, 95);
   let prevented = false, stopped = false;
   tree.element.fire('keydown', {
     key: 'Escape', preventDefault() { prevented = true; }, stopPropagation() { stopped = true; },

@@ -1,5 +1,6 @@
 import './workbench-file-tree.css';
 import { bindContextMenuTrigger } from './context-menu-trigger';
+import { revealFileTreeRow } from './file-tree-scroll';
 import type { WorkbenchSpace, WorkbenchSpaceMenu } from './workbench-home';
 
 interface Folder {
@@ -50,7 +51,7 @@ export function createWorkbenchFileTree(onOpen: (space: WorkbenchSpace) => void,
   element.append(summary, panel);
 
   let lastKey: string | undefined;
-  let current: string | undefined;
+  let current: { row: HTMLButtonElement; ancestors: HTMLDetailsElement[] } | undefined;
   const folderDetails = new Map<string, HTMLDetailsElement>();
   const controlKeys = new Map<HTMLElement, string>();
 
@@ -65,12 +66,16 @@ export function createWorkbenchFileTree(onOpen: (space: WorkbenchSpace) => void,
 
   return {
     element,
+    revealCurrent(): void {
+      if (!current) return;
+      for (const ancestor of current.ancestors) ancestor.open = true;
+      revealFileTreeRow(panel, current.row);
+    },
     update(spaces: readonly WorkbenchSpace[], currentId?: string, directChildren = false): void {
       const key = JSON.stringify([currentId, directChildren, spaces.map(({ id, title, detail, example, kind }) => [id, title, detail, example, kind])]);
       if (lastKey === key) return;
-      const revealCurrent = lastKey === undefined || current !== currentId;
       lastKey = key;
-      current = currentId;
+      current = undefined;
       const active = document.activeElement;
       const focusedKey = active instanceof HTMLElement ? controlKeys.get(active) : undefined;
       const openPaths = new Set([...folderDetails].filter(([, details]) => details.open).map(([path]) => path));
@@ -107,7 +112,7 @@ export function createWorkbenchFileTree(onOpen: (space: WorkbenchSpace) => void,
           button.title = space.kind ? space.title : space.id;
           if (space.id === currentId) {
             button.setAttribute('aria-current', 'page');
-            if (revealCurrent) for (const ancestor of ancestors) ancestor.open = true;
+            current = { row: button, ancestors };
           }
           const activate = () => onOpen(space);
           button.addEventListener('click', activate);
@@ -125,7 +130,7 @@ export function createWorkbenchFileTree(onOpen: (space: WorkbenchSpace) => void,
       panel.replaceChildren(grouped.size ? contents : empty);
       if (focusedKey !== undefined && element.open) {
         const replacement = [...controlKeys].find(([, id]) => id === focusedKey)?.[0];
-        (replacement ?? (summary.hidden ? panel : summary)).focus();
+        (replacement ?? (summary.hidden ? panel : summary)).focus({ preventScroll: true });
       }
     },
   };

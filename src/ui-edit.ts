@@ -57,8 +57,22 @@ export function bindNodeTextInput(
   editor: ReturnType<typeof createNodeTextEditor>,
 ) {
   let composing = false;
-  const update = () => { if (!composing) editor.update(field, input.value); };
-  input.addEventListener('focus', () => { composing = false; editor.begin(field); });
+  let labelValue = '';
+  const update = () => {
+    if (composing) return;
+    const value = input.value;
+    if (field === 'label') {
+      if (value === labelValue) return;
+      labelValue = value;
+    }
+    editor.update(field, value);
+  };
+  input.addEventListener('focus', () => {
+    composing = false;
+    // A single-line control may strip old line breaks before any editing takes place.
+    if (field === 'label') labelValue = input.value;
+    editor.begin(field);
+  });
   input.addEventListener('compositionstart', () => { composing = true; });
   input.addEventListener('compositionend', () => { composing = false; update(); });
   input.addEventListener('input', update);
@@ -70,7 +84,11 @@ export function bindNodeTextInput(
       input.blur();
     }
   });
-  input.addEventListener('blur', () => { composing = false; update(); editor.end(); });
+  input.addEventListener('blur', () => {
+    composing = false;
+    if (field === 'note') update();
+    editor.end();
+  });
 }
 
 let nextInspectorFieldId = 0;
@@ -138,6 +156,7 @@ export function createStructureReflectionEditor(ctx: StructureReflectionEditorCo
 
 export interface EditPanelContext {
   graph: GraphData;
+  getCanvasWidth?: () => number | undefined;
   getSelNode: () => string | null;  setSelNode: (v: string | null) => void;
   getSelEdge: () => number | null;  setSelEdge: (v: number | null) => void;
   getSelGroup: () => string | null; setSelGroup: (v: string | null) => void;
@@ -164,6 +183,7 @@ export interface EditPanelContext {
   revealSelection?: (occluder: HTMLElement) => void | (() => void);
   reportImportError?: (message: string) => void;
   openNodeAttachment?: (node: any) => void;
+  openNodeNote?: (id: string, opener: HTMLButtonElement) => void;
 }
 
 function el(tag: string, opts?: { text?: string; style?: string; type?: string; placeholder?: string; attrs?: Record<string, string> }): HTMLElement {
@@ -194,6 +214,13 @@ export function createEditPanel(
   let exitCollapse: () => void = () => {};
   let revealCoordinator: ReturnType<typeof createInspectorRevealCoordinator> | null = null;
   let resetScrollOnShow = false;
+  let compactSelection = false;
+  const prefersCompactSelection = () => {
+    if (!document.documentElement.classList.contains('has-mobile-toolbar')) return false;
+    if (window.innerWidth <= 900) return true;
+    const canvasWidth = ctx.getCanvasWidth?.() ?? 0;
+    return canvasWidth > 0 && canvasWidth < 620;
+  };
   const showPanel = () => {
     if (_cleanedUp) return;
     const readonly = ctx.canMutate?.() === false;
@@ -207,12 +234,16 @@ export function createEditPanel(
       editPanel.scrollTop = 0;
       resetScrollOnShow = false;
     }
-    if (collapsed) {
-      nodeEdit.style.display = 'none'; edgeEdit.style.display = 'none'; groupEdit.style.display = 'none';
-      titleBar.style.display = 'none'; resizeHandle.style.display = 'none';
-      collapsedHandle.style.display = 'flex';
-    }
-    revealCoordinator?.request();
+    const folded = collapsed || compactSelection;
+    nodeEdit.style.display = !folded && getSelNode() ? 'flex' : 'none';
+    edgeEdit.style.display = !folded && getSelEdge() !== null ? 'flex' : 'none';
+    groupEdit.style.display = !folded && getSelGroup() ? 'flex' : 'none';
+    titleBar.style.display = folded ? 'none' : 'flex';
+    resizeHandle.style.display = folded ? 'none' : '';
+    collapsedHandle.style.display = folded ? 'flex' : 'none';
+    readNoteBtn.hidden = !compactSelection || !ctx.openNodeNote || !String(displayedItem?.note ?? '').trim();
+    if (compactSelection) revealCoordinator?.cancel();
+    else revealCoordinator?.request();
   };
 
   // --- 上下文标题栏（同时作为拖拽把手）---
@@ -231,7 +262,15 @@ export function createEditPanel(
   collapsePanelBtn.className = 'fg-inspector-collapse';
   collapsePanelBtn.addEventListener('pointerdown', (event) => { event.stopPropagation(); });
   collapsePanelBtn.addEventListener('touchstart', (event) => { event.stopPropagation(); }, { passive: true });
-  collapsePanelBtn.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); enterCollapse(); });
+  collapsePanelBtn.addEventListener('click', (event) => {
+    event.preventDefault(); event.stopPropagation();
+    if (getSelNode() && prefersCompactSelection()) {
+      setCompactSelection(true);
+      showPanel();
+      collapsedHandle.focus({ preventScroll: true });
+      draw();
+    } else enterCollapse();
+  });
   titleBar.appendChild(collapsePanelBtn);
   editPanel.insertBefore(titleBar, editPanel.firstChild);
 
@@ -248,6 +287,31 @@ export function createEditPanel(
   collapseDot.className = 'fg-inspector-collapsed-glyph';
   collapsedHandle.appendChild(collapseDot);
   editPanel.appendChild(collapsedHandle);
+  const readNoteBtn = el('button', { type: 'button', text: '正文', attrs: { 'aria-label': '阅读所选节点正文', 'aria-expanded': 'false' } }) as HTMLButtonElement;
+  readNoteBtn.className = 'fg-inspector-read-note';
+  readNoteBtn.hidden = true;
+  readNoteBtn.onclick = () => {
+    const id = getSelNode();
+    if (compactSelection && id) ctx.openNodeNote?.(id, readNoteBtn);
+  };
+  editPanel.insertBefore(readNoteBtn, collapsedHandle);
+
+  const setCompactSelection = (active: boolean) => {
+    if (compactSelection === active) return;
+    compactSelection = active;
+    editPanel.classList.toggle('is-compact-selection', active);
+    if (!active) readNoteBtn.hidden = true;
+    const label = active ? '查看节点属性' : '展开编辑面板';
+    collapsedHandle.setAttribute('aria-label', label);
+    collapsedHandle.title = label;
+    collapseDot.textContent = active ? '属性' : '‹';
+  };
+  const dismissCompactSelection = () => {
+    if (!compactSelection) return;
+    revealCoordinator?.cancel();
+    setCompactSelection(false);
+    editPanel.style.display = 'none';
+  };
 
   // --- 拖动 + 缩放状态（鸿蒙兼容，不用 setPointerCapture）---
   let dragInfo: { sx: number; sy: number; px: number; py: number } | null = null;
@@ -322,12 +386,16 @@ export function createEditPanel(
   // 折叠小方框拖拽事件（函数定义在后，但事件绑定可行）
   let collapsedWasDragged = false;
   collapsedHandle.addEventListener("pointerdown", (e: PointerEvent) => {
-    e.preventDefault(); e.stopPropagation();
+    e.stopPropagation();
+    if (compactSelection) return;
+    e.preventDefault();
     collapsedWasDragged = false;
     startDrag(e.clientX, e.clientY);
   });
   collapsedHandle.addEventListener("touchstart", (e: TouchEvent) => {
-    e.preventDefault(); e.stopPropagation();
+    e.stopPropagation();
+    if (compactSelection) return;
+    e.preventDefault();
     collapsedWasDragged = false;
     if (e.touches[0]) startDrag(e.touches[0].clientX, e.touches[0].clientY);
   }, { passive: false });
@@ -445,6 +513,7 @@ export function createEditPanel(
     window.removeEventListener("touchmove", onTouchMove);
     window.removeEventListener("touchend", onGlobalUp);
     window.removeEventListener("touchcancel", onGlobalUp);
+    window.removeEventListener('mobile-viewport-change', syncKeyboardEditor);
     nodeTextEditor.end();
     structureReflectionEditor.end();
     displayedGraph = null; displayedItem = null; propertyEdit = null;
@@ -720,6 +789,21 @@ export function createEditPanel(
   nNote.setAttribute('aria-describedby', noteHint.id);
   noteHint.appendChild(el('span', { text: 'Ctrl / ⌘ + Enter 完成输入', attrs: { class: 'fg-inspector-key-hint' } }));
   nodeEdit.appendChild(noteHint);
+  let beforeKeyboardScroll = 0;
+  const syncKeyboardEditor = () => {
+    if (_cleanedUp) return;
+    const active = document.activeElement;
+    const editing = document.documentElement.classList.contains('has-mobile-toolbar') && gCont.classList.contains('is-mobile-keyboard-open')
+      && (active === nName || active === nNote) && !compactSelection && editPanel.style.display !== 'none';
+    if (editPanel.classList.contains('is-keyboard-editing') === editing) return;
+    if (editing) beforeKeyboardScroll = editPanel.scrollTop;
+    editPanel.classList.toggle('is-keyboard-editing', editing);
+    editPanel.scrollTop = editing ? 0 : beforeKeyboardScroll;
+    if (editing) revealCoordinator?.request();
+  };
+  window.addEventListener('mobile-viewport-change', syncKeyboardEditor);
+  editPanel.addEventListener('focusin', syncKeyboardEditor);
+  editPanel.addEventListener('focusout', () => queueMicrotask(syncKeyboardEditor));
 
   const structureReflection = el("div", { style: "display:none;flex-direction:column;gap:6px;margin-top:4px;" });
   const purpose = el("textarea", { attrs: { rows: "3" }, style: `width:100%;resize:vertical;font-size:${V('--fg-font-md', '0.85em')};` }) as HTMLTextAreaElement;
@@ -1032,9 +1116,9 @@ export function createEditPanel(
     eIdSpan.textContent = `${label(edge.source)} ${edge.arrow ? '→' : '—'} ${label(edge.target)}`;
   };
   edgeEdit.appendChild(eIdSpan);
-  const eLabel = el("input", { type: "text", placeholder: '它们之间有什么联系？', style: "width:100%;" }) as HTMLInputElement;
+  const eLabel = el('textarea', { attrs: { rows: '1' }, placeholder: '它们之间有什么联系？', style: 'width:100%;resize:vertical;' }) as HTMLTextAreaElement;
   eLabel.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); eLabel.blur(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); eLabel.blur(); }
   });
   makeRow(edgeEdit, '关系说明', eLabel);
   bindAutoSave(eLabel);
@@ -1219,7 +1303,7 @@ export function createEditPanel(
   editPanel.appendChild(groupEdit);
   gCont.appendChild(editPanel);
   if (ctx.revealSelection) revealCoordinator = createInspectorRevealCoordinator(editPanel, gCont, () => {
-    if (collapsed || editPanel.style.display === 'none' || ctx.graph !== displayedGraph) return null;
+    if (collapsed || compactSelection || editPanel.style.display === 'none' || ctx.graph !== displayedGraph) return null;
     const nodeId = getSelNode(), edgeIndex = getSelEdge();
     const item = nodeId ? ctx.graph.nodes.find(node => node.id === nodeId)
       : edgeIndex !== null ? ctx.graph.edges[edgeIndex] : null;
@@ -1256,7 +1340,7 @@ export function createEditPanel(
     const restoreControlFocus = document.activeElement === collapsedHandle;
     collapsed = false;
     editPanel.classList.remove('is-collapsed');
-    titleBar.style.display = ''; resizeHandle.style.display = '';
+    titleBar.style.display = 'flex'; resizeHandle.style.display = '';
     collapsedHandle.style.display = 'none';
     // 展开到初始默认大小/位置
     editPanel.style.width = ''; editPanel.style.height = '';
@@ -1275,6 +1359,13 @@ export function createEditPanel(
   // 单击折叠小方框 → 展开（拖拽过则跳过）
   collapsedHandle.addEventListener("click", (e) => {
     e.preventDefault(); e.stopPropagation();
+    if (compactSelection) {
+      const node = ctx.graph.nodes.find(item => item.id === getSelNode());
+      if (displayedGraph !== ctx.graph || !node || node !== displayedItem) { dismissCompactSelection(); return; }
+      fillNode(node.id, 'details');
+      collapsePanelBtn.focus({ preventScroll: true });
+      return;
+    }
     if (collapsedWasDragged) { collapsedWasDragged = false; return; }
     exitCollapse();
   });
@@ -1297,17 +1388,17 @@ export function createEditPanel(
       }
       editPanel.scrollTop = 0;
     }
-    nodeEdit.style.display = s === 'node' ? 'flex' : 'none';
-    edgeEdit.style.display = s === 'edge' ? 'flex' : 'none';
-    groupEdit.style.display = s === 'group' ? 'flex' : 'none';
   };
-  const fillNode = (id: string) => {
+  const fillNode = (id: string, presentation?: 'compact' | 'details') => {
     propertyEdit = null;
     nodeTextEditor.end();
     structureReflectionEditor.end();
     const n = ctx.graph.nodes.find(n => n.id === id); if (!n) { clearEd(); return; }
+    const same = displayedGraph === ctx.graph && displayedItem === n;
+    setCompactSelection(presentation === 'compact' || (!presentation && same && compactSelection));
     showSection('node', n);
     setSelNode(id); setSelEdge(null); setSelGroup(null);
+    if (presentation === 'details' && collapsed) exitCollapse();
     nName.value = n.label || ''; nNote.value = n.note || '';
     const structureNode = isStructureNode(n);
     structureReflection.style.display = structureNode ? 'flex' : 'none';
@@ -1340,6 +1431,7 @@ export function createEditPanel(
     propertyEdit = null;
     nodeTextEditor.end();
     const e = ctx.graph.edges[idx]; if (!e) { clearEd(); return; }
+    setCompactSelection(false);
     showSection('edge', e);
     setSelEdge(idx); setSelNode(null); setSelGroup(null);
     updateEdgeEndpoints(e);
@@ -1352,6 +1444,7 @@ export function createEditPanel(
     propertyEdit = null;
     nodeTextEditor.end();
     const g = ctx.graph.groups.find(g => g.id === id); if (!g) { clearEd(); return; }
+    setCompactSelection(false);
     showSection('group', g);
     setSelGroup(id); setSelNode(null); setSelEdge(null);
     gIdSpan.textContent = `ID: ${g.id}`; gLabel.value = g.label; gMode.value = g.displayMode || 'none';
@@ -1387,6 +1480,7 @@ export function createEditPanel(
   };
   const clearEd = () => {
     revealCoordinator?.cancel();
+    setCompactSelection(false);
     propertyEdit = null;
     nodeTextEditor.end();
     structureReflectionEditor.end();
@@ -1395,8 +1489,8 @@ export function createEditPanel(
     nTagsContainer.innerHTML = '';
     if (ctx.clearLinkMode) ctx.clearLinkMode();
     else { setLinkMode(false); setLinkSrc(null); }
-    draw();
     if (editPanel.style.display !== 'none') editPanel.style.display = 'none';
+    draw();
   };
 
   swapBtn.onclick = () => {
@@ -1422,5 +1516,6 @@ export function createEditPanel(
   };
 
   return { editPanel, fillNode, fillEdge, fillGroup, clearEd, updateOpacity, saveCurrent, cleanupDragListeners,
+    prefersCompactSelection, dismissCompactSelection,
     revealSelection: () => revealCoordinator?.request() };
 }

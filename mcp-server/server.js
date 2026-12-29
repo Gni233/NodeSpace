@@ -22,8 +22,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, extname, basename, resolve, dirname, relative } from 'node:path';
 import { homedir, platform } from 'node:os';
 import { createInterface } from 'node:readline';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { resolveInside } from './path-utils.js';
+import { nodeCreationTools, decodeNodeCreation, NodeCreationInputError } from './node-creation-contract.js';
 import graphFolderConfig from '../electron/graph-folder.cjs';
 
 const { resolveGraphDirectory } = graphFolderConfig;
@@ -160,9 +161,6 @@ function assignCreatedOrders(nodes, existingNodes) {
   });
 }
 
-function assignCreatedOrder(node, existingNodes) {
-  return assignCreatedOrders([node], existingNodes)[0];
-}
 
 function endpointId(endpoint) {
   return typeof endpoint === 'object' ? endpoint?.id : endpoint;
@@ -249,33 +247,72 @@ function normalizeStructureRelations(graph) {
   return { dissolvedStructureIds, protectedStructureIds };
 }
 
+// A revision is the exact on-disk text, not the repaired/rendered graph object.
+const graphReads = new WeakMap();
+const graphRevision = raw => createHash('sha256').update(raw).digest('hex');
+
+async function readGraphContents(path) {
+  try { return await readFile(path, 'utf-8'); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+const historyKey = path => platform() === 'win32' ? path.toLowerCase() : path;
+
 async function readGraph(name) {
-  const p = graphPath(name);
-  if (!existsSync(p)) return null;
-  const data = JSON.parse(await readFile(p, 'utf-8'));
+  const path = graphPath(name);
+  const raw = await readGraphContents(path);
+  if (raw === null) return null;
+  const data = JSON.parse(raw);
   repairCreatedOrders(data.nodes);
+  graphReads.set(data, { path, raw });
   return data;
 }
 
-// ---- 图操作串行锁（在 tools/call dispatch 层使用，保证每个图只有一个操作执行） ----
-const _writeLocks = new Map(); // graphKey → Promise
+// Serial execution protects directory refreshes and graph-name aliases.
+let requestLock = Promise.resolve();
 
-async function writeGraph(name, data, { undo = true } = {}) {
-  if (!existsSync(DATA_DIR)) await mkdir(DATA_DIR, { recursive: true });
-  const sn = snapshotName(name);
-  if (undo) {
-    const prevData = await readGraph(sn);
-    if (prevData) {
-      undoStack.push({ graph: sn, data: JSON.parse(JSON.stringify(prevData)) });
-      if (undoStack.length > MAX_UNDO) undoStack.shift();
-      redoStack.length = 0;
-    }
+function revisionConflict() {
+  return new Error('图在其他编辑器中已变更或被删除；操作已取消，保留磁盘内容。请重新读取图后再试。');
+}
+
+async function replaceGraphIfUnchanged(path, expectedRaw, replacement) {
+  if (await readGraphContents(path) !== expectedRaw) throw revisionConflict();
+  const temp = path + '.tmp.' + randomUUID();
+  try {
+    await writeFile(temp, replacement, { encoding: 'utf-8', flag: 'wx' });
+    // External editors need not honor our process lock. Check immediately
+    // before the atomic replace; this is optimistic conflict detection.
+    if (await readGraphContents(path) !== expectedRaw) throw revisionConflict();
+    await rename(temp, path);
+  } finally {
+    await unlink(temp).catch(error => {
+      if (error.code !== 'ENOENT') log('[NodeSpace MCP] 无法清理临时图:', error.message);
+    });
   }
-  const p = graphPath(name);
-  // 原子写入：先写临时文件，再 rename
-  const tmpPath = p + '.tmp.' + randomUUID();
-  await writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-  await rename(tmpPath, p);
+}
+
+async function writeGraph(name, data) {
+  const path = graphPath(name);
+  const key = historyKey(path);
+  const previous = graphReads.get(data);
+  const nextRaw = JSON.stringify(data, null, 2);
+  if (!previous) {
+    // Auto-creation must also be exclusive if another editor created the file.
+    if (!await createGraph(name, data)) throw revisionConflict();
+    clearHistory(key);
+    return;
+  }
+  if (previous.path !== path) throw revisionConflict();
+  await replaceGraphIfUnchanged(path, previous.raw, nextRaw);
+  const previousRevision = graphRevision(previous.raw);
+  const latestUndo = lastHistory(undoStack, key);
+  const latestRedo = lastHistory(redoStack, key);
+  // A user change creates a history boundary; later agent edits must not
+  // resurrect snapshots preceding that change.
+  if ((latestUndo && latestUndo.expectedRevision !== previousRevision)
+    || (latestRedo && latestRedo.expectedRevision !== previousRevision)) clearHistory(key);
+  else clearHistory(key, redoStack);
+  pushHistory(undoStack, { graph: key, raw: previous.raw, expectedRevision: graphRevision(nextRaw) });
 }
 
 async function createGraph(name, data) {
@@ -310,25 +347,42 @@ async function createGraph(name, data) {
 
 // ---- 撤销/重做 ----
 const MAX_UNDO = 50;
-const undoStack = []; // { graph, data }
-const redoStack = []; // { graph, data }
+const undoStack = []; // { graph: absolute path key, raw, expectedRevision }
+const redoStack = [];
 
 function snapshotName(graph) { return graph.replace(/\.json$/, ''); }
 
-async function pushUndo(graph) {
-  const name = snapshotName(graph);
-  const data = await readGraph(name);
-  if (!data) return;
-  // 深度拷贝，防止引用污染
-  undoStack.push({ graph: name, data: JSON.parse(JSON.stringify(data)) });
-  if (undoStack.length > MAX_UNDO) undoStack.shift();
-  redoStack.length = 0; // 新操作清空 redo
+function lastHistory(stack, key) { return stack.findLast(entry => entry.graph === key); }
+function pushHistory(stack, entry) {
+  stack.push(entry);
+  if (stack.length > MAX_UNDO) stack.shift();
+}
+function clearHistory(key, onlyStack) {
+  let count = 0;
+  for (const stack of onlyStack ? [onlyStack] : [undoStack, redoStack]) {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].graph === key) { stack.splice(i, 1); count++; }
+    }
+  }
+  return count;
 }
 
-// 在所有会修改数据的 handler 中调用此包装器
-async function mutating(graph, fn) {
-  await pushUndo(graph);
-  return fn();
+async function applyHistory(graph, from, to, action) {
+  const path = graphPath(graph);
+  const key = historyKey(path);
+  const entry = lastHistory(from, key);
+  if (!entry) return { error: `图 "${snapshotName(graph)}" 没有可${action}的操作。` };
+  const current = await readGraphContents(path);
+  if (current === null || graphRevision(current) !== entry.expectedRevision) throw revisionConflict();
+  await replaceGraphIfUnchanged(path, current, entry.raw);
+  // History changes only after successful commit.
+  from.splice(from.lastIndexOf(entry), 1);
+  pushHistory(to, { graph: key, raw: current, expectedRevision: graphRevision(entry.raw) });
+  return {
+    ok: true,
+    undoCount: undoStack.filter(e => e.graph === key).length,
+    redoCount: redoStack.filter(e => e.graph === key).length,
+  };
 }
 
 async function listGraphs() {
@@ -377,59 +431,7 @@ const TOOLS = [
       required: ['graph'],
     },
   },
-  {
-    name: 'create_node',
-    description: '在图中创建一个新节点。自动布局下 x/y 只是可重算的显示缓存，可省略。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        graph: { type: 'string', description: '图文件名，不含 .json 后缀' },
-        label: { type: 'string', description: '节点显示标签' },
-        x: { type: 'number', description: 'X 坐标，默认随机 0~800' },
-        y: { type: 'number', description: 'Y 坐标，默认随机 0~600' },
-        headingLevel: { type: 'number', description: '标题级别 1-6，1=最大，默认 1' },
-        tags: { type: 'array', items: { type: 'string' }, description: '标签数组' },
-        note: { type: 'string', description: '备注文本' },
-        color: { type: 'string', description: '自定义颜色，如 #FF6600；空字符串跟随主题' },
-        radius: { type: 'number', description: '节点半径，默认基于 headingLevel' },
-        hyperlink: { type: 'string', description: '超链接 URL' },
-        fixed: { type: 'boolean', description: '是否固定位置，默认 false' },
-        collapsed: { type: 'boolean', description: '是否折叠，默认 false' },
-      },
-      required: ['graph', 'label'],
-    },
-  },
-  {
-    name: 'create_nodes_batch',
-    description: '批量创建节点。每项只需 label 和可选的 tags/x/y 等字段。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        graph: { type: 'string', description: '图文件名' },
-        nodes: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              label: { type: 'string' },
-              x: { type: 'number' },
-              y: { type: 'number' },
-              headingLevel: { type: 'number' },
-              tags: { type: 'array', items: { type: 'string' } },
-              note: { type: 'string' },
-              color: { type: 'string' },
-              radius: { type: 'number' },
-              fixed: { type: 'boolean' },
-              collapsed: { type: 'boolean' },
-            },
-            required: ['label'],
-          },
-          description: '节点数组',
-        },
-      },
-      required: ['graph', 'nodes'],
-    },
-  },
+  ...nodeCreationTools,
   {
     name: 'update_node',
     description: '更新一个节点的属性。只传需要修改的字段，未传字段保持不变。',
@@ -848,6 +850,37 @@ const TOOLS = [
 ];
 
 // ---- 工具实现 ----
+// Node creation is a single mutation; only the explicit input policy differs.
+function createNodeRecord({ label, x, y, headingLevel, tags, note, color, radius, hyperlink, fixed, collapsed }) {
+  const id = label.replace(/\s+/g, '-').replace(/[^\w\u4e00-\u9fff\-]/g, '').slice(0, 40) + '-' + randomUUID().slice(0, 6);
+  const defaultRadius = [0, 20, 17, 14, 12, 10, 8][Math.min(6, headingLevel)];
+  const nx = x ?? Math.round(Math.random() * 800);
+  const ny = y ?? Math.round(Math.random() * 600);
+  const node = {
+    id, label, x: nx, y: ny, headingLevel,
+    tags: tags || [], note: note || '', color: color || '',
+    radius: radius ?? defaultRadius, hyperlink: hyperlink || '',
+    fixed, fx: fixed ? nx : null, fy: fixed ? ny : null, collapsed,
+    _isNew: false, mediaType: null, mediaUrl: null, radiusMode: 'level',
+  };
+  if (color !== undefined) assignExplicitColor(node, color);
+  return node;
+}
+
+async function executeNodeCreation(args, mode) {
+  // Decode every node before reading or writing a graph; invalid batch input
+  // cannot leave a partial graph or a misleading history entry.
+  const { graph, nodes } = decodeNodeCreation(args, mode);
+  const existing = await readGraph(graph);
+  const data = existing ?? { nodes: [], edges: [], groups: [], settings: { layoutMode: 'auto' } };
+  const created = nodes.map(createNodeRecord);
+  assignCreatedOrders(created, data.nodes);
+  for (const node of created) data.nodes.push(node);
+  await writeGraph(graph, data);
+  return { graph, nodes: created, createdGraph: existing === null };
+}
+
+const publicToolNames = new Set(TOOLS.map(tool => tool.name));
 const handlers = {
   async list_graphs() {
     const graphs = await listGraphs();
@@ -873,6 +906,7 @@ const handlers = {
         selectedTooltip: false, expandedMedia: [],
       } });
     if (!created) return { error: `图 "${name}" 已存在。` };
+    clearHistory(historyKey(graphPath(name)));
     return { ok: true, name };
   },
 
@@ -880,6 +914,7 @@ const handlers = {
     const fp = graphPath(name);
     if (!existsSync(fp)) return { error: `图 "${name}" 不存在。` };
     await unlink(fp);
+    clearHistory(historyKey(fp));
     return { ok: true };
   },
 
@@ -889,6 +924,8 @@ const handlers = {
     if (!existsSync(oldFp)) return { error: `图 "${oldName}" 不存在。` };
     if (existsSync(newFp)) return { error: `目标图名 "${newName}" 已存在。` };
     await rename(oldFp, newFp);
+    clearHistory(historyKey(oldFp));
+    clearHistory(historyKey(newFp));
     return { ok: true, oldName, newName };
   },
 
@@ -1004,69 +1041,20 @@ const handlers = {
     };
   },
 
-  async create_node({ graph, label, x, y, headingLevel = 1, tags, note, color, radius, hyperlink, fixed = false, collapsed = false }) {
-    const data = await readGraph(graph);
-    if (!data) {
-      // 自动创建新图
-      const newData = { nodes: [], edges: [], groups: [], settings: { layoutMode: 'auto' } };
-      const r = handlers._createNode(newData, { label, x, y, headingLevel, tags, note, color, radius, hyperlink, fixed, collapsed });
-      await writeGraph(graph, newData);
-      return { created: r.node, message: `已在新图 "${graph}" 中创建节点。` };
-    }
-
-    const r = handlers._createNode(data, { label, x, y, headingLevel, tags, note, color, radius, hyperlink, fixed, collapsed });
-    await writeGraph(graph, data);
-    return { created: r.node };
+  async create_node(args) {
+    const result = await executeNodeCreation(args, 'single');
+    return result.createdGraph
+      ? { created: result.nodes[0], message: `已在新图 "${result.graph}" 中创建节点。` }
+      : { created: result.nodes[0] };
   },
 
-  _createNode(data, { label, x, y, headingLevel = 1, tags, note, color, radius, hyperlink, fixed = false, collapsed }, assignOrder = true) {
-    const id = label.replace(/\s+/g, '-').replace(/[^\w\u4e00-\u9fff\-]/g, '').slice(0, 40) + '-' + randomUUID().slice(0, 6);
-    const h = Math.max(1, Math.min(6, headingLevel));
-    const defaultRadius = [0, 20, 17, 14, 12, 10, 8][Math.min(6, h)];
-    const nx = x ?? Math.round(Math.random() * 800);
-    const ny = y ?? Math.round(Math.random() * 600);
-    // headingLevel >= 3 的节点默认折叠，减少初始渲染压力
-    const isCollapsed = collapsed !== undefined ? collapsed : (h >= 3);
-    const node = {
-      id,
-      label,
-      x: nx,
-      y: ny,
-      headingLevel: h,
-      tags: tags || [],
-      note: note || '',
-      color: color || '',
-      radius: radius ?? defaultRadius,
-      hyperlink: hyperlink || '',
-      fixed,
-      fx: fixed ? nx : null,
-      fy: fixed ? ny : null,
-      collapsed: isCollapsed,
-      _isNew: false,
-      mediaType: null,
-      mediaUrl: null,
-      radiusMode: 'level',
+  async create_nodes_batch(args) {
+    const result = await executeNodeCreation(args, 'batch');
+    const created = result.nodes;
+    return {
+      created, count: created.length,
+      ...(result.createdGraph ? { message: `已在新图 "${result.graph}" 中批量创建 ${created.length} 个节点。` } : {}),
     };
-    if (color !== undefined) assignExplicitColor(node, color);
-    if (assignOrder) assignCreatedOrder(node, data.nodes);
-    data.nodes.push(node);
-    return { node };
-  },
-
-  async create_nodes_batch({ graph, nodes }) {
-    const data = await readGraph(graph);
-    if (!data) {
-      const newData = { nodes: [], edges: [], groups: [], settings: { layoutMode: 'auto' } };
-      const created = nodes.map(n => handlers._createNode(newData, n, false).node);
-      assignCreatedOrders(created, []);
-      await writeGraph(graph, newData);
-      return { created, count: created.length, message: `已在新图 "${graph}" 中批量创建 ${created.length} 个节点。` };
-    }
-    const created = nodes.map(n => handlers._createNode(data, n, false).node);
-    const existingNodes = data.nodes.slice(0, -created.length);
-    assignCreatedOrders(created, existingNodes);
-    await writeGraph(graph, data);
-    return { created, count: created.length };
   },
 
   async update_node({ graph, nodeId, ...updates }) {
@@ -1273,50 +1261,20 @@ const handlers = {
   },
 
   async undo({ graph }) {
-    const name = snapshotName(graph);
-    const entry = undoStack.filter(e => e.graph === name).pop();
-    if (!entry) return { error: `图 "${name}" 没有可撤销的操作。` };
-
-    // 从栈中移除
-    const idx = undoStack.lastIndexOf(entry);
-    undoStack.splice(idx, 1);
-
-    // 当前状态推入 redo
-    const current = await readGraph(name);
-    if (current) {
-      redoStack.push({ graph: name, data: JSON.parse(JSON.stringify(current)) });
-    }
-
-    // 恢复旧状态（writeGraph 时禁用 undo 循环）
-    await writeGraph(name, entry.data, { undo: false });
-    return { ok: true, remainingUndo: undoStack.filter(e => e.graph === name).length, redoAvailable: redoStack.filter(e => e.graph === name).length };
+    const result = await applyHistory(graph, undoStack, redoStack, '撤销');
+    if (!result.ok) return result;
+    return { ok: true, remainingUndo: result.undoCount, redoAvailable: result.redoCount };
   },
 
   async redo({ graph }) {
-    const name = snapshotName(graph);
-    const entry = redoStack.filter(e => e.graph === name).pop();
-    if (!entry) return { error: `图 "${name}" 没有可重做的操作。` };
-
-    const idx = redoStack.lastIndexOf(entry);
-    redoStack.splice(idx, 1);
-
-    // 当前状态推入 undo
-    const current = await readGraph(name);
-    if (current) {
-      undoStack.push({ graph: name, data: JSON.parse(JSON.stringify(current)) });
-    }
-
-    await writeGraph(name, entry.data, { undo: false });
-    return { ok: true, redoRemaining: redoStack.filter(e => e.graph === name).length, undoAvailable: undoStack.filter(e => e.graph === name).length };
+    const result = await applyHistory(graph, redoStack, undoStack, '重做');
+    if (!result.ok) return result;
+    return { ok: true, redoRemaining: result.redoCount, undoAvailable: result.undoCount };
   },
 
   async clear_undo({ graph }) {
     if (graph) {
-      const name = snapshotName(graph);
-      const before = undoStack.filter(e => e.graph === name).length + redoStack.filter(e => e.graph === name).length;
-      for (let i = undoStack.length - 1; i >= 0; i--) { if (undoStack[i].graph === name) undoStack.splice(i, 1); }
-      for (let i = redoStack.length - 1; i >= 0; i--) { if (redoStack[i].graph === name) redoStack.splice(i, 1); }
-      return { ok: true, cleared: before };
+      return { ok: true, cleared: clearHistory(historyKey(graphPath(graph))) };
     }
     const total = undoStack.length + redoStack.length;
     undoStack.length = 0;
@@ -1695,28 +1653,23 @@ function handleRequest(req) {
 
   if (method === 'tools/call') {
     const { name, arguments: args } = params || {};
-    const handler = handlers[name];
+    const handler = publicToolNames.has(name) && Object.hasOwn(handlers, name) ? handlers[name] : undefined;
     if (!handler) {
       return send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } });
     }
-    // 刷新数据目录（与用户当前打开的文件夹同步）
-    refreshDataDir();
-    // 同一图的工具调用串行化：先到先执行，后续排队（防止并发读→改→写导致数据丢失）
-    const graphKey = args?.graph || args?.name || args?.oldName || '_global';
-    const prevLock = _writeLocks.get(graphKey) || Promise.resolve();
-    let lockResolve;
-    const nextLock = new Promise(r => { lockResolve = r; });
-    _writeLocks.set(graphKey, nextLock);
-
-    prevLock.then(() => {
-      return Promise.resolve(handler.call(handlers, args || {}));
+    // Refresh inside the serialized request, not while another request
+    // is still using the previous workspace.
+    requestLock = requestLock.then(() => {
+      refreshDataDir();
+      return handler.call(handlers, args || {});
     }).then(result => {
       const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
       send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } });
     }).catch(err => {
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true } });
-    }).finally(() => {
-      lockResolve();
+      const errorText = err instanceof NodeCreationInputError
+        ? JSON.stringify({ error: err.message, code: 'INVALID_ARGUMENT', field: err.field })
+        : `Error: ${err.message}`;
+      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: errorText }], isError: true } });
     });
     return;
   }
@@ -1749,8 +1702,7 @@ function main() {
 
   process.stdin.on('end', () => {
     // 等待所有正在执行的图操作完成后才退出
-    const pending = [..._writeLocks.values()];
-    Promise.all(pending).then(() => {
+    requestLock.then(() => {
       log('[NodeSpace MCP] Shutdown.');
       process.exit(0);
     });

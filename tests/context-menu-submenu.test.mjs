@@ -72,10 +72,12 @@ test('context menu routes all outside handling through the menu tree', async () 
   const source = await readFile(path.join(root, 'src', 'ui-contextmenu.ts'), 'utf8');
 
   assert.match(source, /const openMenus = new ContextMenuTree<HTMLElement>\(\);/);
-  assert.match(source, /export function closeContextMenu\(\) \{\s*openMenus\.closeAll\(\);/);
-  assert.match(source, /!openMenus\.contains\(e\.target as Node \| null\)/);
+  assert.match(source, /function removeContextMenu\(\) \{[\s\S]*?openMenus\.closeAll\(\);/);
+  assert.match(source, /function dismissOutsideMenu\([^)]*\) \{[\s\S]*?openMenus\.contains\(target as Node \| null\)/);
+  assert.match(source, /function onDocPointerDown\([^)]*\) \{\s*dismissOutsideMenu\(e\.target\);/);
+  assert.match(source, /function onDocTouchStart\([^)]*\) \{\s*dismissOutsideMenu\(e\.target\);/);
   assert.match(source, /openMenus\.closeAllExcept\(menu\);\s*container\.appendChild\(sub\);\s*openMenus\.register\(sub\);/);
-  assert.match(source, /item\.action\?\.\(\);\s*closeContextMenu\(\);/);
+  assert.match(source, /item\.action\?\.\(\);\s*removeContextMenu\(\);/);
   assert.doesNotMatch(source, /onSubClose/);
   assert.match(source, /if \(currentMenu !== menu\) return;/);
 });
@@ -110,7 +112,7 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
     getAttribute(name) { return this.attributes[name]; }
     addEventListener(type, listener) { this.listeners[type] = listener; }
     focus() { document.activeElement = this; }
-    click() { this.onclick?.(); }
+    click(detail = 0, pointerType) { this.onclick?.({ detail, pointerType }); }
   }
   document.body = new Element();
   document.createElement = () => new Element();
@@ -123,6 +125,10 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
     return id;
   };
   const clearTimeout = id => timers.delete(id);
+  const frames = new Map();
+  const requestAnimationFrame = callback => { const id = ++nextTimer; frames.set(id, callback); return id; };
+  const cancelAnimationFrame = id => frames.delete(id);
+  const runFrames = () => { for (const [id, callback] of [...frames]) { frames.delete(id); callback(); } };
   const runHover = () => {
     for (const [id, callback] of [...timers]) {
       timers.delete(id);
@@ -131,8 +137,9 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   };
   const menuStorage = new Map();
   const localStorage = { getItem: key => menuStorage.get(key), setItem: (key, value) => menuStorage.set(key, value) };
-  const previous = Object.fromEntries(['document', 'window', 'HTMLElement', 'setTimeout', 'clearTimeout', 'localStorage'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  for (const [name, value] of Object.entries({ document, window, HTMLElement: Element, setTimeout, clearTimeout, localStorage })) {
+  const globals = { document, window, HTMLElement: Element, setTimeout, clearTimeout, requestAnimationFrame, cancelAnimationFrame, localStorage };
+  const previous = Object.fromEntries(Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  for (const [name, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   }
   t.after(() => {
@@ -152,7 +159,10 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   const calls = [];
   let focusWhenInvoked;
   const action = label => ({ label, action: () => { focusWhenInvoked = document.activeElement; calls.push(label); } });
-  const commands = ['edit', 'child', 'link', 'pin'].map(icon => ({ icon, item: action(icon) }));
+  const commands = ['edit', 'child', 'link', 'pin'].map(icon => ({
+    icon,
+    item: icon === 'link' ? { label: icon, children: [action('链接动作')] } : action(icon),
+  }));
   const remaining = [
     action('duplicate'),
     { label: '共享到', children: [{ label: '笔记', children: [action('图 A')] }] },
@@ -168,6 +178,10 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
     assert.ok(button, `Expected a wedge for ${text}`);
     return button;
   };
+  const assertGlassMatchesSectors = ring => {
+    const sectors = ring.children.map(button => button.style['--fg-wheel-sector'].slice(6, -2));
+    assert.equal(ring.style['--fg-wheel-glass'], `path("${sectors.join(' ')}")`);
+  };
 
   open();
   const [wheel] = container.children;
@@ -178,6 +192,7 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   assert.equal(initial.children.length, 5);
   assert.equal(document.activeElement, initial.children[0]);
   assert.ok(initial.children.every(button => /^path\("M .* A 146 146 .* L .* A 52 52 .* Z"\)$/.test(button.style['--fg-wheel-sector'])));
+  assertGlassMatchesSectors(initial);
   press(wheel, 'ArrowRight');
   assert.notEqual(document.activeElement, initial.children[0]);
   press(wheel, 'End');
@@ -208,7 +223,9 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   assert.equal(more.getAttribute('aria-expanded'), 'true');
   assert.equal(second.children.length, remaining.length);
   assert.deepEqual(second.children.map(label), remaining.map(item => item.label));
+  assert.equal(label(document.activeElement), 'edit');
   assert.ok(second.children.every(button => / A 153 153 /.test(button.style['--fg-wheel-sector'])));
+  assertGlassMatchesSectors(second);
   assert.notEqual(expanded.style.top, '445px');
   wedge(second, '共享到').listeners.pointerenter(pointer);
   runHover();
@@ -228,6 +245,32 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   assert.equal(container.children.length, 0);
   assert.equal(document.activeElement, opener);
 
+  let mixedDismissals = 0;
+  open({ onDismiss: () => { mixedDismissals++; } });
+  const [mixedWheel] = container.children;
+  const [mixedRoot] = mixedWheel.children;
+  wedge(mixedRoot, '更多').click();
+  wedge(mixedWheel.children[1], '共享到').click();
+  document.activeElement.click();
+  assert.equal(label(document.activeElement), '图 A');
+  const otherBranch = wedge(mixedRoot, 'link');
+  otherBranch.listeners.pointerenter(pointer);
+  runHover();
+  assert.equal(mixedWheel.children.length, 2);
+  assert.equal(otherBranch.getAttribute('aria-expanded'), 'true');
+  assert.ok(document.activeElement === otherBranch, 'Hovering a new branch keeps focus in the wheel');
+  press(mixedWheel, 'Escape');
+  assert.equal(mixedWheel.children.length, 1);
+  assert.equal(document.activeElement, otherBranch);
+  assert.equal(mixedDismissals, 0);
+  press(mixedWheel, 'Home');
+  assert.equal(label(document.activeElement), 'edit');
+  press(mixedWheel, 'Escape');
+  assert.equal(document.activeElement, opener);
+  assert.equal(mixedDismissals, 1);
+  contextMenu.closeContextMenu();
+  assert.equal(mixedDismissals, 1);
+
   window.innerWidth = 390;
   let selectionClears = 0;
   contextMenu.sharedState.clearSelection = () => { selectionClears++; };
@@ -238,17 +281,52 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   const diameter = parseFloat(compactWheel.children[0].style['--fg-wheel-diameter']);
   assert.ok(parseFloat(compactWheel.style.left) + diameter / 2 <= 390 - 26 - 8);
   const compactMore = wedge(compactWheel.children[0], '更多');
-  const tap = button => { button.listeners.pointerdown({ button: 0, pointerType: 'touch' }); button.click(); };
+  const finger = { button: 0, buttons: 1, pointerType: 'touch', isPrimary: true, pointerId: 4, clientX: 160, clientY: 320 };
+  const pressFinger = button => {
+    window.listeners.pointerdown?.(finger);
+    button.listeners.pointerdown(finger);
+  };
+  const liftFinger = (button, event = finger) => {
+    window.listeners.pointerup?.(event);
+    button.listeners.pointerup(event);
+  };
+  const tap = button => {
+    hitTarget = button;
+    pressFinger(button);
+    liftFinger(button);
+    button.click(1, 'touch');
+  };
+  compactMore.click(1, 'touch');
+  assert.equal(compactWheel.children.length, 1);
   tap(compactMore);
   assert.equal(compactWheel.children.length, 2);
   assert.equal(compactMore.getAttribute('aria-expanded'), 'true');
-  compactMore.listeners.pointerdown({ button: 0, pointerType: 'touch' });
+  pressFinger(compactMore);
+  window.listeners.pointercancel(finger);
   compactMore.listeners.pointercancel();
-  compactMore.click();
+  liftFinger(compactMore);
+  assert.equal(compactWheel.children.length, 2);
+  pressFinger(compactMore);
+  liftFinger(compactMore, { ...finger, clientX: finger.clientX + 15 });
+  compactMore.click(1);
   assert.equal(compactWheel.children.length, 2);
   tap(compactMore);
   assert.equal(compactWheel.children.length, 1);
   assert.equal(compactMore.getAttribute('aria-expanded'), 'false');
+  const beforeEdit = calls.length;
+  tap(wedge(compactWheel.children[0], 'edit'));
+  assert.equal(calls.length, beforeEdit + 1);
+  assert.equal(container.children.length, 0);
+  let swallowed = false;
+  window.listeners.click({ ...finger, detail: 1, preventDefault() { swallowed = true; }, stopImmediatePropagation() {} });
+  assert.equal(swallowed, true);
+  assert.equal(window.listeners.click, undefined);
+
+  open({ clearSelection: false });
+  tap(wedge(container.children[0].children[0], 'edit'));
+  assert.equal(typeof window.listeners.click, 'function');
+  window.listeners.pointerdown(finger);
+  assert.equal(window.listeners.click, undefined);
 
   window.innerWidth = 200;
   open({ label: '空间操作', returnFocus: () => opener, clearSelection: false });
@@ -262,10 +340,48 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   assert.equal(selectionClears, 0);
 
   window.innerWidth = 800;
-  open({ label: '空间操作', returnFocus: opener, clearSelection: false });
+  open({ label: '空间操作', returnFocus: opener, clearSelection: false, onDismiss: () => { mixedDismissals++; } });
   container.children[0].children[0].children[0].click();
   assert.equal(focusWhenInvoked, opener);
   assert.equal(selectionClears, 0);
+  assert.equal(mixedDismissals, 1);
+
+  open({ onDismiss: () => { mixedDismissals++; } });
+  document.listeners.pointerdown({ target: document.body });
+  assert.equal(mixedDismissals, 2);
+  open({ onDismiss: () => { mixedDismissals++; } });
+  contextMenu.closeContextMenu();
+  assert.equal(mixedDismissals, 3);
+
+  const selectionCanvas = new Element();
+  selectionCanvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: window.innerWidth - 5, bottom: window.innerHeight });
+  open({ label: '选区操作', selectionCanvas, returnFocus: opener });
+  const [selectionWheel] = container.children;
+  const selectionFocus = document.activeElement;
+  const clearCount = selectionClears;
+  contextMenu.closeContextMenuForCanvasGesture(selectionCanvas);
+  document.listeners.pointerdown({ target: selectionCanvas });
+  document.listeners.touchstart({ target: selectionCanvas });
+  assert.equal(container.children[0], selectionWheel);
+  assert.equal(selectionClears, clearCount);
+  window.innerWidth = 390;
+  window.innerHeight = 840;
+  window.listeners.resize();
+  window.listeners.resize();
+  assert.equal(frames.size, 1);
+  runFrames();
+  assert.equal(container.children[0], selectionWheel);
+  assert.ok(parseFloat(selectionWheel.style.left) + 146 < 390 - 26);
+  assert.equal(document.activeElement, selectionFocus);
+  document.listeners.pointerdown({ target: document.body });
+  assert.equal(container.children.length, 0);
+  assert.equal(selectionClears, clearCount);
+  assert.equal(window.listeners.resize, undefined);
+  open({ label: '选区操作', selectionCanvas, returnFocus: opener });
+  press(container.children[0], 'Escape');
+  assert.equal(selectionClears, clearCount + 1);
+  window.innerWidth = 800;
+  window.innerHeight = 600;
 
   const actions = Array.from({ length: 9 }, (_, index) => action(`动作 ${index + 1}`));
   const swatchAction = { ...actions[8], icon: 'color', swatch: '#4477aa' };
@@ -296,20 +412,22 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   const at = (wheel, button, scale = 1) => button
     ? center(wheel).map((value, index) => value + parseFloat(button.style[index ? '--fg-wheel-y' : '--fg-wheel-x']) * scale)
     : center(wheel);
-  const dragEvent = ([clientX, clientY], buttons = 1) => ({
-    clientX, clientY, buttons, button: 0, pointerId: 1, pointerType: 'mouse', preventDefault() {}, stopPropagation() {},
+  const dragEvent = ([clientX, clientY], buttons = 1, pointerType = 'mouse') => ({
+    clientX, clientY, buttons, button: 0, isPrimary: true, pointerId: 1, pointerType, preventDefault() {}, stopPropagation() {},
   });
-  const startDrag = (source, target, scale) => {
+  const startDrag = (source, target, scale, pointerType) => {
     const wheel = currentWheel();
-    source.listeners.pointerdown(dragEvent(at(wheel, source)));
+    const begin = dragEvent(at(wheel, source), 1, pointerType);
+    window.listeners.pointerdown?.(begin);
+    source.listeners.pointerdown(begin);
     hitTarget = target;
     const end = at(wheel, target, scale);
-    window.listeners.pointermove(dragEvent(end));
+    window.listeners.pointermove(dragEvent(end, 1, pointerType));
     return end;
   };
-  const drop = (source, target, scale) => {
-    const end = startDrag(source, target, scale);
-    window.listeners.pointerup(dragEvent(end, 0));
+  const drop = (source, target, scale, pointerType) => {
+    const end = startDrag(source, target, scale, pointerType);
+    window.listeners.pointerup(dragEvent(end, 0, pointerType));
   };
   const actionsBeforeDrag = [...calls];
   openReorder('测试轮盘 · 图 A');
@@ -351,6 +469,20 @@ test('node wheel keeps its concentric fans, supports drag ordering, and restores
   openReorder('独立轮盘');
   assert.deepEqual(labels(), ['编辑 (7)', '固定', '分类']);
   openReorder('测试轮盘 · 图 C');
+  assert.deepEqual(labels(), ['固定', '分类', '编辑 (7)']);
+  assert.deepEqual(calls, actionsBeforeDrag);
+
+  openReorder('触控轮盘');
+  const entry = wedge(primaryRing(), '编辑 (7)');
+  const branch = wedge(primaryRing(), '分类');
+  startDrag(entry, branch, 1.35, 'touch');
+  window.listeners.pointerdown({ pointerId: 2, pointerType: 'touch' });
+  assert.equal(window.listeners.pointerup, undefined);
+  assert.deepEqual(labels(), ['编辑 (7)', '固定', '分类']);
+  assert.deepEqual(calls, actionsBeforeDrag);
+  drop(entry, branch, 1.35, 'touch');
+  assert.equal(label(currentWheel().children[1].children[0]), '编辑 (7)');
+  drop(wedge(currentWheel().children[1], '编辑 (7)'), null, 1, 'touch');
   assert.deepEqual(labels(), ['固定', '分类', '编辑 (7)']);
   assert.deepEqual(calls, actionsBeforeDrag);
 });

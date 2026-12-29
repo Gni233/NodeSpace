@@ -20,6 +20,14 @@ async function transpiledModule(relativePath) {
     const groupUrl = `data:text/javascript;base64,${Buffer.from(groupOutput).toString('base64')}`;
     source = source.replaceAll("'../group-membership'", `'${groupUrl}'`);
   }
+  if (source.includes("'../hierarchy-motion'")) {
+    const motionSource = await readFile(path.join(root, 'src', 'hierarchy-motion.ts'), 'utf8');
+    const motionOutput = ts.transpileModule(motionSource, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const motionUrl = `data:text/javascript;base64,${Buffer.from(motionOutput).toString('base64')}`;
+    source = source.replaceAll("'../hierarchy-motion'", `'${motionUrl}'`);
+  }
   if (source.includes("'./semantic-zoom'")) {
     const zoomSource = await readFile(path.join(root, 'src', 'semantic-zoom.ts'), 'utf8');
     const zoomOutput = ts.transpileModule(zoomSource, {
@@ -73,10 +81,85 @@ test('only tiny semantic gaps fall back to straight segments', async () => {
   assert.equal(buildSemanticEdgeRoute({ x: 0, y: 0 }, { x: 32, y: 0 }, grammar, 'long-enough').kind, 'cubic');
 });
 
+test('opposing arrows have stable sides and fold projections leave the direct lanes in order', async () => {
+  const { planParallelEdgeLanes } = await transpiledModule('src/parallel-edge-routes.ts');
+  const edge = (index, sourceId, targetId, arrow, folded = false) => ({ index, sourceId, targetId, arrow, folded });
+  const edges = [edge(0, 'a', 'b', true), edge(1, 'b', 'a', true), edge(2, 'b', 'a', false),
+    edge(3, 'a', 'b', true), edge(4, 'a', 'c', true), edge(5, 'a', 'a', false)];
+  const offsets = list => Object.fromEntries([...planParallelEdgeLanes(list)].map(([index, lane]) => [index, lane.offset]));
+  const direct = offsets(edges);
+  assert.deepEqual(Object.keys(direct), ['0', '1', '2', '3']);
+  assert.equal(direct[2], 0);
+  assert.ok(direct[1] < 0 && direct[0] > 0 && direct[3] > direct[0]);
+  const folded = offsets([...edges, edge(6, 'a', 'b', true, true), edge(7, 'b', 'a', false, true)]);
+  assert.deepEqual(Object.fromEntries(Object.entries(folded).slice(0, 4)), direct);
+  assert.ok(folded[6] > direct[3] && folded[7] < direct[1]);
+  assert.equal(offsets(edges.filter(edge => edge.index !== 0))[3], direct[0]);
+  assert.equal(offsets(edges.filter(edge => edge.index !== 2))[1], direct[1]);
+});
+
+test('offset curves use separate ports and hit routes without losing the original arrow direction', async () => {
+  const { buildParallelEdgeRoute, planParallelEdgeLanes } = await transpiledModule('src/parallel-edge-routes.ts');
+  const { semanticEdgePoint, semanticEdgeTangent, sampleSemanticEdgeRoute } = await transpiledModule('src/semantic-edge-grammar.ts');
+  const { hitTestEdge } = await transpiledModule('src/geometry/hit.ts');
+  const a = { id: 'a', x: 0, y: 0 }, b = { id: 'b', x: 260, y: 0 };
+  const edges = [{ source: 'a', target: 'b', arrow: true }, { source: 'b', target: 'a', arrow: true },
+    { source: 'b', target: 'a', arrow: false }, { source: 'a', target: 'b', arrow: true }];
+  const lanes = planParallelEdgeLanes(edges.map(({ source, target, arrow }, index) => ({ index, sourceId: source, targetId: target, arrow })));
+  const cardBoundary = (ux, uy) => Math.min(32 / Math.abs(ux), 25 / Math.abs(uy)) + 1;
+  const routes = edges.map(({ source, arrow }, index) => {
+    const forward = source === 'a';
+    return buildParallelEdgeRoute(forward ? a : b, forward ? b : a, forward, lanes.get(index), cardBoundary,
+      (ux, uy) => cardBoundary(ux, uy) + (arrow ? 6 : 0));
+  });
+  for (const progress of [.1, .25, .5, .75, .9]) {
+    const y = routes.map((route, index) => semanticEdgePoint(route, edges[index].source === 'a' ? progress : 1 - progress).y);
+    assert.ok(y[1] < y[2] && y[2] < y[0] && y[0] < y[3]);
+  }
+  assert.ok(routes[3].end.y > routes[0].end.y);
+  assert.ok(routes.every(route => [route.start, route.end].every(point => Math.min(point.x, b.x - point.x) > 32)));
+  assert.deepEqual(routes.map(route => Math.sign(semanticEdgeTangent(route, 1).x)), [1, -1, -1, 1]);
+  routes.forEach((route, index) => {
+    const p = semanticEdgePoint(route, .5);
+    assert.equal(hitTestEdge(p.x, p.y, edges, [a, b], 4, { renderedRoute: edge => sampleSemanticEdgeRoute(routes[edges.indexOf(edge)]) }), index);
+  });
+  assert.equal(buildParallelEdgeRoute(a, { x: 70, y: 0 }, true, lanes.get(0), cardBoundary, cardBoundary), undefined);
+});
+
 test('semantic solid routes receive a subtle under-stroke', async () => {
   const source = await readFile(path.join(root, 'src', 'pixi-edges.ts'), 'utf8');
   assert.match(source, /semanticMode && dashLen === 0/);
-  assert.match(source, /drawSolidRoute\(glowG, route, contentWidth \+ 2\.8, baseColor, edgeAlpha \* 0\.12\)/);
+  assert.match(source, /drawTo\(glowG, contentWidth \+ 2\.8, baseColor, edgeAlpha \* 0\.12\)/);
+});
+
+test('painted semantic selection uses valid Pixi stroke opacity after motion fades', async t => {
+  const { buildSync } = require('esbuild');
+  const { outputFiles: [output] } = buildSync({
+    entryPoints: [path.join(root, 'src', 'pixi-edges.ts')],
+    external: ['pixi.js'],
+    bundle: true, platform: 'node', format: 'esm', write: false,
+  });
+  const pixi = import.meta.resolve('pixi.js');
+  const code = output.text.replaceAll('"pixi.js"', JSON.stringify(pixi));
+  const { updateEdges } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const { Container } = await import(pixi);
+  const layer = new Container();
+  t.after(() => layer.destroy({ children: true }));
+  const nodes = [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 160, y: 45 }];
+  const graph = { nodes, edges: [{ source: 'a', target: 'b', kind: 'hierarchy' }], groups: [] };
+  const opacity = (selection = {}, line = '_lineGfx') => {
+    updateEdges(layer, graph, nodes, { hiddenNodes: new Set(), semanticMode: true, ...selection });
+    const strokes = layer[line].context.instructions.filter(entry => entry.action === 'stroke');
+    return [...new Set(strokes.map(entry => entry.data.style.alpha))];
+  };
+  const box = { boxSelectedEdgeIndices: new Set([0]) };
+  assert.deepEqual(opacity(), [.6]);
+  assert.deepEqual(opacity(box), [1]);
+  assert.deepEqual(opacity({ selectedEdgeIndex: 0 }, '_selectedLineGfx'), [1]);
+  const faded = .88 * 1.15 * .4;
+  assert.deepEqual(opacity({ ...box, collapseEdgeFade: new Map([[0, .4]]) }), [faded]);
+  assert.deepEqual(opacity({ alpha: -.15 }), [0]);
+  assert.deepEqual(opacity(), [.6]);
 });
 
 test('semantic disclosure preserves the backbone and reveals labels with focus and zoom', async () => {
@@ -109,4 +192,6 @@ test('curved semantic routes remain selectable through route-aware hit testing',
   const explicitMidpoint = explicitRoute[Math.floor(explicitRoute.length / 2)];
   assert.notEqual(explicitMidpoint.y, 0);
   assert.equal(hitTestEdge(explicitMidpoint.x, explicitMidpoint.y, explicitEdges, nodes, 0, { routePoints: grammar.semanticEdgePolyline }), 0);
+  const duplicateProjection = [...nodes, { id: 'a', x: 500, y: 500 }];
+  assert.equal(hitTestEdge(60, 0, [{ source: nodes[0], target: nodes[1] }], duplicateProjection), 0);
 });

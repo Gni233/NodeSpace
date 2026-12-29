@@ -91,6 +91,52 @@ test('Vault location ids and breadcrumbs move between root, folders, and source 
   ]);
 });
 
+test('a moved note restores the selected source heading rather than a same-name reference card', async () => {
+  const { vault } = await loadVaultModules();
+  const beforePath = '来源/同名.md';
+  const afterPath = '归档/改名.md';
+  const markdown = ['# 讲义', '## 甲处', '### 复核（低温）', '甲处正文。',
+    '## 乙处', '### 复核（低温）', '乙处正文。'].join('\n');
+  const before = vault.markdownToGraph(beforePath, markdown);
+  const after = vault.markdownToGraph(afterPath, '\n\n' + markdown);
+  const selected = before.nodes.find(node => node.sourceRef?.headingPath === '讲义#乙处#复核（低温）');
+  const restored = after.nodes.find(node => node.sourceRef?.headingPath === selected.sourceRef.headingPath);
+  assert.notEqual(selected.id, restored.id);
+  assert.notEqual(selected.sourceRef.line, restored.sourceRef.line);
+  const reference = { ...restored, id: 'external-reference', resourceRef: { path: '另一处/同名.md', kind: 'markdown' } };
+  const foreign = { ...restored, id: 'foreign-source', sourceRef: { ...restored.sourceRef, path: '另一处/同名.md' } };
+
+  assert.equal(vault.findRelocatedVaultNode(selected, [reference, foreign, ...after.nodes], beforePath, afterPath), restored);
+  assert.equal(vault.findRelocatedVaultNode(selected, [reference, foreign], beforePath, afterPath), null);
+  assert.equal(vault.findRelocatedVaultNode(before.nodes[0], after.nodes, beforePath, afterPath), after.nodes[0]);
+  assert.equal(vault.findRelocatedVaultNode(selected, [selected, ...after.nodes], beforePath, afterPath), selected);
+  assert.equal(vault.findRelocatedVaultNode(selected, [selected, { ...selected }], beforePath, afterPath), null);
+  assert.equal(vault.findRelocatedVaultNode(selected, [...after.nodes, { ...reference, id: restored.id }], beforePath, afterPath), null);
+  assert.equal(vault.findRelocatedVaultNode(selected, after.nodes, '另一处/同名.md', afterPath), null);
+});
+
+test('relocated blocks and repeated complete heading paths require a unique source location', async () => {
+  const { vault } = await loadVaultModules();
+  const oldPath = '原文.md', newPath = '归档/原文.md';
+  const sourceNode = (id, path, address) => ({ id, sourceRef: { path, kind: 'markdown', ...address } });
+  const address = { heading: '问题', headingPath: '讲义#问题' };
+  const previous = sourceNode('old', oldPath, { ...address, line: 8 });
+  const early = sourceNode('early', newPath, { ...address, line: 4 });
+  const exact = sourceNode('exact', newPath, { ...address, line: 8 });
+  const later = sourceNode('later', newPath, { ...address, line: 18 });
+  assert.equal(vault.findRelocatedVaultNode(previous, [early, later, exact], oldPath, newPath), exact);
+  assert.equal(vault.findRelocatedVaultNode(previous, [early, later], oldPath, newPath), null);
+  assert.equal(vault.findRelocatedVaultNode(previous, [early, exact, { ...exact, id: 'also-exact' }], oldPath, newPath), null);
+  const oldUnaddressed = sourceNode('old-legacy', oldPath, { heading: '问题', line: 8 });
+  assert.equal(vault.findRelocatedVaultNode(oldUnaddressed, [exact], oldPath, newPath), null);
+
+  const oldBlock = sourceNode('old-block', oldPath, { block: 'quote-id', line: 22 });
+  const movedBlock = sourceNode('moved-block', newPath, { block: 'quote-id', line: 29 });
+  const otherBlock = sourceNode('other-block', newPath, { block: 'elsewhere', line: 22 });
+  assert.equal(vault.findRelocatedVaultNode(oldBlock, [otherBlock, movedBlock], oldPath, newPath), movedBlock);
+  assert.equal(vault.findRelocatedVaultNode(oldBlock, [movedBlock, { ...movedBlock, id: 'ambiguous-block' }], oldPath, newPath), null);
+});
+
 test('Vault viewport memory is local UI state and ignores ordinary graph tabs', async () => {
   const { vault, navigation } = await loadVaultModules();
   const values = new Map();
@@ -106,6 +152,56 @@ test('Vault viewport memory is local UI state and ignores ordinary graph tabs', 
   assert.equal(memory.load('普通图.json'), null);
 });
 
+test('space viewports are remembered separately by mounted library, graph and pane', async () => {
+  const { navigation } = await loadVaultModules();
+  const values = new Map();
+  const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  let scope = 'library:a';
+  const memory = new navigation.ViewportMemory(storage, () => scope);
+  memory.save('[0,"A.json"]', { centerX: 120, centerY: 15, scale: .8 });
+  memory.save('[1,"A.json"]', { centerX: -3, centerY: 40, scale: 1.4 });
+  scope = 'library:b';
+  assert.equal(memory.load('[0,"A.json"]'), null);
+  memory.save('[0,"A.json"]', { centerX: 99, centerY: 10, scale: 2.4 });
+  scope = 'library:a';
+  assert.equal(memory.load('[0,"A.json"]').centerX, 120);
+  assert.equal(memory.load('[1,"A.json"]').centerX, -3);
+  assert.equal(memory.load('[0,"B.json"]'), null);
+});
+
+test('moving a graph carries its pane viewports without inheriting either reused path', async () => {
+  const { navigation } = await loadVaultModules();
+  const values = new Map();
+  const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  let scope = 'library:a';
+  const memory = new navigation.ViewportMemory(storage, () => scope);
+  const key = (pane, tab) => JSON.stringify([pane, tab]);
+  const oldPath = 'A/同名图.json', sibling = 'B/同名图.json', newPath = 'A/改名图.json';
+  const remember = (pane, tab, scale) => memory.save(key(pane, tab), { centerX: scale * 30, centerY: -scale * 25, scale });
+  remember(0, oldPath, 1.55);
+  remember(1, oldPath, .62);
+  remember(5, oldPath, 2.1);
+  remember(0, sibling, .86);
+  remember(1, newPath, 2.3);
+  remember(3, newPath, 3.2);
+  const original = memory.load(key(1, oldPath));
+  scope = 'library:b';
+  remember(0, oldPath, .9);
+  remember(1, newPath, 1.28);
+  scope = 'library:a';
+
+  memory.moveSpace(oldPath, newPath);
+  assert.equal(memory.load(key(0, newPath))?.scale, 1.55);
+  assert.deepEqual(memory.load(key(1, newPath)), original);
+  assert.equal(memory.load(key(5, newPath))?.scale, 2.1);
+  assert.equal(memory.load(key(3, newPath)), null);
+  assert.equal(memory.load(key(0, sibling))?.scale, .86);
+  assert.ok([0, 1, 5].every(index => memory.load(key(index, oldPath)) === null));
+  scope = 'library:b';
+  assert.equal(memory.load(key(0, oldPath))?.scale, .9);
+  assert.equal(memory.load(key(1, newPath))?.scale, 1.28);
+});
+
 test('desktop wiring makes read-only Vault cards enterable and keeps breadcrumb responsive', async () => {
   const [main, events, sidebar, css] = await Promise.all([
     readFile(path.join(root, 'src', 'main.ts'), 'utf8'),
@@ -115,7 +211,7 @@ test('desktop wiring makes read-only Vault cards enterable and keeps breadcrumb 
   ]);
   assert.match(main, /openVaultProjectionTarget/);
   assert.match(main, /vaultGraphFileName/);
-  assert.match(main, /restoreVaultViewportForPane/);
+  assert.match(main, /restorePaneOpeningViewport/);
   assert.match(main, /if \(isVaultLocationTabId\(fileName\)\) return true/);
   assert.match(events, /canDoubleClickReadOnlyNode/);
   assert.match(sidebar, /onSelectVaultFolder/);

@@ -61,6 +61,46 @@ test('compact titles stay near reading size at modest zoom-out with a bounded sc
   assert.equal(semanticZoomProfile(NaN).nodeTitleScale, 1);
 });
 
+test('compact branch titles and selected neighbors fade in a continuous order before the details', async () => {
+  const { semanticZoomProfile: profile } = await loadSemanticZoom();
+  const keys = ['detailTitleAlpha', 'branchTitleAlpha', 'neighborTitleAlpha'];
+  for (let tick = 15; tick < 54; tick++) {
+    const current = profile(tick / 100), next = profile((tick + 1) / 100);
+    for (const key of keys) assert.ok(next[key] >= current[key] && next[key] - current[key] < .08);
+    assert.ok(current.detailTitleAlpha <= current.branchTitleAlpha);
+    assert.ok(current.branchTitleAlpha <= current.neighborTitleAlpha);
+  }
+  assert.equal(profile(.3).detailTitleAlpha, 0);
+  assert.ok(profile(.3).branchTitleAlpha > .3);
+  assert.ok(profile(.3).neighborTitleAlpha > .7);
+  assert.ok(keys.every(key => profile(.53)[key] === 1));
+});
+
+test('overview roles count distinct visible branches and cap neighbors on a narrow pane', async () => {
+  const { semanticOverviewTitles } = await loadSemanticZoom();
+  const node = (id, headingLevel = 6, collapsed = false) => ({ id, headingLevel, label: id, collapsed });
+  const nodes = [node('root', 1), node('fork', 3), node('leaf'), node('parallel', 4), node('folded', 2, true),
+    node('peer'), node('hidden'), node('removed', 1), node('projected', 3), node('unrelated')];
+  const edge = (source, target, fields) => ({ source, target, ...fields });
+  const edges = [
+    edge({ id: 'root' }, 'fork'), edge('fork', 'leaf'), edge('fork', 'parallel'), edge('leaf', 'peer'),
+    edge('parallel', 'leaf'), edge('parallel', 'leaf'), edge('leaf', 'hidden'),
+    edge('leaf', 'removed', { _dyingAt: 3 }), edge('leaf', 'projected', { _structureMembership: true }),
+  ];
+  const options = { hidden: new Set(['hidden']), selected: 'leaf', width: 360, height: 740 };
+  const priorities = semanticOverviewTitles(nodes, edges, options);
+  assert.equal(priorities.get('root'), 'branch');
+  assert.equal(priorities.get('folded'), 'branch');
+  assert.equal(priorities.get('fork'), 'neighbor');
+  assert.equal(priorities.get('parallel'), 'neighbor');
+  assert.equal(priorities.get('peer'), 'detail');
+  assert.equal(priorities.get('removed'), 'detail');
+  assert.equal(priorities.get('projected'), 'detail');
+  assert.equal(priorities.has('hidden'), false);
+  assert.equal(semanticOverviewTitles(nodes, edges, { ...options, selected: null }).get('parallel'), 'detail');
+  assert.equal(semanticOverviewTitles(nodes.slice(0, 5), edges, options).size, 0);
+});
+
 test('automatic rendering wires one budget through cards, relationships, regions, and media detail', async () => {
   const [main, lens, nodes, edges, scene] = await Promise.all([
     readFile(path.join(root, 'src', 'main.ts'), 'utf8'),

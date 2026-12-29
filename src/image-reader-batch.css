@@ -1,0 +1,25 @@
+.fg-image-batch-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.fg-image-batch-navigation[hidden] { display: none; }
+.fg-image-batch-navigation .fg-media-reader-action { min-width: 32px; padding-inline: 6px; font-size: 18px; line-height: 1; }
+.fg-image-batch-navigation .fg-media-reader-action:disabled { opacity: .45; cursor: default; }
+.fg-image-batch-progress {
+  min-width: 3.5ch;
+  padding-inline: 2px;
+  color: var(--fg-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+@media (pointer: coarse), (max-width: 600px) {
+  .fg-image-batch-navigation .fg-media-reader-action { min-width: 44px; min-height: 44px; }
+}

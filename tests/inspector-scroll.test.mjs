@@ -26,13 +26,16 @@ test('a hidden scrolled editor reopens at its new content while refreshing the s
     set scrollTop(value) { if (this.style.display !== 'none') scroll = value; },
   };
   const section = () => ({ style: {} }), graph = {}, item = {};
+  const reveal = [];
   const context = {
     editPanel: panel, _cleanedUp: false, resetScrollOnShow: false,
     ctx: { graph, canMutate: () => true }, displayedGraph: null, displayedItem: null,
     inspectorTitle: {}, document: { activeElement: null },
     radModeSelect: {}, groupDelBtn: {}, isStructureNode: () => false, isStructureCollection: () => false,
     nodeEdit: section(), edgeEdit: section(), groupEdit: section(), titleBar: section(),
-    resizeHandle: section(), collapsedHandle: section(), collapsed: false, revealCoordinator: null,
+    resizeHandle: section(), collapsedHandle: section(), readNoteBtn: { hidden: true }, collapsed: false, compactSelection: false,
+    getSelNode: () => 'a', getSelEdge: () => null, getSelGroup: () => null,
+    revealCoordinator: { request() { reveal.push('request'); }, cancel() { reveal.push('cancel'); } },
   };
   const sectionFor = actual('showSection', context), show = actual('showPanel', context);
   sectionFor('node', item);
@@ -47,4 +50,40 @@ test('a hidden scrolled editor reopens at its new content while refreshing the s
   context.displayedGraph = null; context.displayedItem = null;
   sectionFor('edge', {}); show();
   assert.equal(panel.scrollTop, 0, 'changing section also resets after the hidden panel is rendered');
+  context.compactSelection = true;
+  show();
+  assert.equal(context.nodeEdit.style.display, 'none');
+  assert.equal(context.collapsedHandle.style.display, 'flex');
+  assert.equal(context.readNoteBtn.hidden, true);
+  context.ctx.openNodeNote = () => {};
+  context.displayedItem = { note: '一段正文' };
+  show();
+  assert.equal(context.readNoteBtn.hidden, false);
+  assert.equal(reveal.at(-1), 'cancel', 'a compact selection leaves the camera alone');
+  context.compactSelection = false;
+  show();
+  assert.equal(context.nodeEdit.style.display, 'flex');
+  assert.equal(context.titleBar.style.display, 'flex');
+  assert.equal(reveal.at(-1), 'request');
+});
+
+test('touch selection in a narrow landscape pane uses the compact inspector', () => {
+  let touchToolbar = true;
+  let canvasWidth = 458;
+  const context = {
+    window: { innerWidth: 922 },
+    document: { documentElement: { classList: { contains: name => name === 'has-mobile-toolbar' && touchToolbar } } },
+    ctx: { getCanvasWidth: () => canvasWidth },
+  };
+  const prefersCompact = actual('prefersCompactSelection', context);
+  assert.equal(prefersCompact(), true);
+  canvasWidth = 620;
+  assert.equal(prefersCompact(), false);
+  canvasWidth = 0;
+  assert.equal(prefersCompact(), false, 'an unmounted canvas supplies no width');
+  context.window.innerWidth = 394;
+  assert.equal(prefersCompact(), true, 'a portrait viewport already fits the compact mobile layout');
+  touchToolbar = false;
+  canvasWidth = 458;
+  assert.equal(prefersCompact(), false, 'a narrow desktop window keeps the regular inspector');
 });

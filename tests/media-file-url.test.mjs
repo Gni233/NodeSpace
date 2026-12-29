@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 const ts = createRequire(import.meta.url)('typescript');
-const source = ts.createSourceFile('media-nodes.ts', await readFile(new URL('../src/media-nodes.ts', import.meta.url), 'utf8'), ts.ScriptTarget.ES2022, true);
+const source = ts.createSourceFile('media-file-url.ts', await readFile(new URL('../src/media-file-url.ts', import.meta.url), 'utf8'), ts.ScriptTarget.ES2022, true);
 const fn = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'toFileUrl');
 const output = ts.transpileModule(fn.getText(source), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { toFileUrl } = await import(`data:text/javascript;base64,${Buffer.from(output).toString('base64')}`);

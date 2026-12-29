@@ -1,3 +1,15 @@
+import type { Viewport } from 'pixi-viewport';
+
+/** Keep tracking both touches while a foreground drag pauses canvas movement. */
+export function pauseTouchViewportPan(viewport: Pick<Viewport, 'plugins'>): () => void {
+  const plugins = ['drag', 'wheel', 'decelerate'].filter(name => {
+    const plugin = viewport.plugins.get(name, true);
+    return plugin && !plugin.paused;
+  });
+  for (const name of plugins) viewport.plugins.pause(name);
+  return () => { for (const name of plugins) viewport.plugins.resume(name); };
+}
+
 export type CanvasGestureMode =
   | 'idle'
   | 'pending-node'

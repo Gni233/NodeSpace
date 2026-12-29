@@ -55,6 +55,7 @@ const isEditable = (value: Element | null): boolean => {
 export function createMobileViewportCoordinator(root: HTMLElement): MobileViewportCoordinator {
   let largestVisualHeight = window.visualViewport?.height || window.innerHeight;
   let previousWidth = window.visualViewport?.width || window.innerWidth;
+  let previousGeometry = '';
   let pendingFrame: number | null = null;
   let focusTimer: number | undefined;
 
@@ -76,12 +77,19 @@ export function createMobileViewportCoordinator(root: HTMLElement): MobileViewpo
       largestVisualHeight,
       editableFocused,
     });
+    const geometry = `${width}:${metrics.visualHeight}:${metrics.visualTop}:${metrics.bottomInset}`;
+    const geometryChanged = geometry !== previousGeometry;
+    previousGeometry = geometry;
     for (const target of [document.documentElement, root]) {
       target.style.setProperty('--ns-visual-viewport-height', `${metrics.visualHeight}px`);
       target.style.setProperty('--ns-visual-viewport-top', `${metrics.visualTop}px`);
       target.style.setProperty('--ns-visual-bottom', `${metrics.bottomInset}px`);
     }
-    root.classList.toggle('is-mobile-keyboard-open', metrics.keyboardOpen);
+    const keyboardChanged = root.classList.contains('is-mobile-keyboard-open') !== metrics.keyboardOpen;
+    if (keyboardChanged) {
+      root.classList.toggle('is-mobile-keyboard-open', metrics.keyboardOpen);
+    }
+    if (geometryChanged || keyboardChanged) window.dispatchEvent(new Event('mobile-viewport-change'));
   };
 
   const refresh = () => {

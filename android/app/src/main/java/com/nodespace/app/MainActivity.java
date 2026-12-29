@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ApkInstallerPlugin.class);
         registerPlugin(SafPlugin.class);
+        registerPlugin(GraphStoragePlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

@@ -1,4 +1,5 @@
 import type { NodeTitleHitBounds } from './geometry/hit';
+import { NODE_TITLE_VISIBLE_ALPHA } from './node-radius';
 import type { NodeSprite } from './pixi-nodes';
 
 /** Pixi bounds use canvas coordinates; pointer hit tests use this pane's world. */
@@ -11,13 +12,15 @@ export function renderedNodeTitleHitBounds(
 ): NodeTitleHitBounds | null {
   if (!sprite || (sprite as any)._dyingAnim) return null;
   const label = sprite.label;
+  const formulaBounds = sprite.formulaTitleBounds;
+  if (sprite.titleEditing && !includeEditingLabel) return null;
   if (!label?.parent || !sprite.container?.parent || !String(label.text || '').trim()) return null;
   let alpha = 1;
   let direct = true, inViewport = false;
   let offsetX = 0, offsetY = 0, scaleX = 1, scaleY = 1, screenScaleX = 1, screenScaleY = 1;
   for (let item: any = label; item; item = item.parent) {
-    if (item.destroyed || item.visible === false || item.measurable === false
-      || (item.renderable === false && !(includeEditingLabel && item === label))) return null;
+    if (item.destroyed || item.culled || item.visible === false || item.measurable === false
+      || (item.renderable === false && !((includeEditingLabel || formulaBounds || sprite.titleExpanded) && item === label))) return null;
     alpha *= item.alpha ?? 1;
     if (item === viewport) inViewport = true;
     if (!direct) continue;
@@ -35,11 +38,11 @@ export function renderedNodeTitleHitBounds(
       scaleX *= matrix.a; scaleY *= matrix.d;
     }
   }
-  if (!Number.isFinite(alpha) || alpha < .1) return null;
+  if (!Number.isFinite(alpha) || alpha <= NODE_TITLE_VISIBLE_ALPHA) return null;
   if (direct && inViewport && typeof label.getLocalBounds === 'function') {
     // Text owns its geometry; only labels with children/effects need subtree bounds.
-    const local = label.children.length === 0 && !label.effects?.length
-      ? label.bounds : label.getLocalBounds();
+    const local = formulaBounds ?? (label.children.length === 0 && !label.effects?.length
+      ? label.bounds : label.getLocalBounds());
     const startX = offsetX + local.x * scaleX, startY = offsetY + local.y * scaleY;
     const endX = startX + local.width * scaleX, endY = startY + local.height * scaleY;
     const left = Math.min(startX, endX), top = Math.min(startY, endY);

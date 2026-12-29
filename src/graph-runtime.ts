@@ -8,6 +8,7 @@ export class GraphRuntime {
   saveTimeout: ReturnType<typeof setTimeout> | null = null;
   dirty = false;
   externalConflict = false;
+  recoveryExpectedDisk?: string | null;
   fileOperationActive = false;
   private textEditorOwner: object | null = null;
   private owners = new Set<object>();
@@ -16,6 +17,7 @@ export class GraphRuntime {
   private operationGeneration = 0;
   private pendingSaves = 0;
   private disposed = false;
+  private desktopDiskVersion?: { scope: string; contents: string };
 
   constructor(
     fileName: string,
@@ -72,9 +74,23 @@ export class GraphRuntime {
   get saveGeneration(): number { return this.operationGeneration; }
   get savePending(): boolean { return this.pendingSaves > 0; }
 
+  rememberDesktopDiskVersion(scope: string, contents: string): void {
+    this.desktopDiskVersion = { scope, contents };
+  }
+
+  expectedDesktopDiskVersion(scope: string): string | null {
+    return this.desktopDiskVersion?.scope === scope ? this.desktopDiskVersion.contents : null;
+  }
+
+  expectedWriteDiskVersion(desktopScope: string | null): string | null | undefined {
+    if (this.recoveryExpectedDisk !== undefined) return this.recoveryExpectedDisk;
+    return desktopScope ? this.expectedDesktopDiskVersion(desktopScope) ?? undefined : undefined;
+  }
+
   markSaved(revision = this.revision): boolean {
     if (revision !== this.revision) return false;
     this.dirty = false;
+    this.recoveryExpectedDisk = undefined;
     return true;
   }
 
@@ -114,6 +130,10 @@ export class GraphRuntime {
 
   clearExternalConflict(): void {
     this.externalConflict = false;
+  }
+
+  async waitForSaves(): Promise<void> {
+    await this.saveChain;
   }
 
   async invalidateSaves(): Promise<void> {

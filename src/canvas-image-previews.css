@@ -1,0 +1,41 @@
+.ns-canvas-images {
+  position: fixed;
+  inset: 0;
+  z-index: 8;
+  pointer-events: none;
+}
+
+.ns-canvas-image {
+  position: absolute;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  padding: 3px;
+  border: 1px solid var(--ns-stroke-strong);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--ns-panel-strong, var(--fg-surface));
+  box-shadow: var(--ns-shadow-float);
+  color: var(--fg-text-muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: zoom-in;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.ns-canvas-image[hidden] { display: none; }
+.ns-canvas-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+  border-radius: 5px;
+  pointer-events: none;
+}
+.ns-canvas-image[data-automatic] { box-shadow: none; }
+.ns-canvas-image:disabled { cursor: default; pointer-events: none; }
+.ns-canvas-image:focus-visible { outline: 2px solid var(--fg-accent); outline-offset: 2px; }
+.ns-canvas-image:hover:enabled { border-color: var(--fg-accent); }

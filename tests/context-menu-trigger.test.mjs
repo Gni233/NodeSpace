@@ -45,6 +45,9 @@ test('a held card opens its own context actions once and consumes the release cl
   expire();
   card.emit('contextmenu', pointer());
   card.emit('pointerup', pointer());
+  const touchEnd = pointer({ cancelable: true });
+  card.emit('touchend', touchEnd);
+  assert.equal(touchEnd.defaultPrevented, true);
   const releaseClick = pointer();
   card.emit('click', releaseClick);
   assert.equal(releaseClick.stopped && releaseClick.defaultPrevented, true);
@@ -52,9 +55,40 @@ test('a held card opens its own context actions once and consumes the release cl
 
   card.emit('pointerdown', pointer());
   card.emit('pointerup', pointer());
+  const tapEnd = pointer({ cancelable: true });
+  card.emit('touchend', tapEnd);
+  assert.equal(tapEnd.defaultPrevented, undefined);
   const tap = pointer();
   card.emit('click', tap);
   assert.equal(tap.defaultPrevented, undefined);
+});
+
+test('a wall hold leaves the next tap on a nested card clickable', () => {
+  const { bind, trigger, expire } = fixture();
+  const card = trigger(), wall = trigger(), opened = [];
+  bind(card, () => opened.push('card'), { touch: true });
+  bind(wall, () => opened.push('wall'), { touch: true });
+
+  wall.emit('pointerdown', pointer());
+  expire();
+  wall.emit('pointerup', pointer());
+  const heldRelease = pointer({ cancelable: true });
+  wall.emit('touchend', heldRelease);
+  assert.equal(heldRelease.defaultPrevented, true);
+
+  const tapStart = pointer({ pointerId: 2 });
+  card.emit('pointerdown', tapStart);
+  wall.emit('pointerdown', tapStart);
+  card.emit('pointerup', tapStart);
+  wall.emit('pointerup', tapStart);
+  const tapEnd = pointer({ cancelable: true });
+  card.emit('touchend', tapEnd);
+  wall.emit('touchend', tapEnd);
+  assert.equal(tapEnd.defaultPrevented, undefined);
+  const click = pointer();
+  wall.emit('click', click);
+  assert.equal(click.stopped, undefined);
+  assert.deepEqual(opened, ['wall']);
 });
 
 test('pans, canceled pointers and a second finger cancel the pending context action', () => {

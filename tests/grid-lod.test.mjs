@@ -61,3 +61,63 @@ test('grid primitives never shrink into the sub-pixel shimmer range', () => {
   }
   assert.equal(grid.gridWorldSize(1.5, 2, 0.85), 1.5);
 });
+
+test('hidden grids skip node scans and graphics work but reveal again with their original spacing', async () => {
+  const tally = { allocations: 0, clears: 0, nodeReads: 0 };
+  class Graphics {
+    constructor() { tally.allocations++; this.dots = []; }
+    clear() { tally.clears++; this.dots = []; }
+    circle(x, y) { this.dots.push([x, y]); return this; }
+    fill() { return this; }
+    moveTo() { return this; }
+    lineTo() { return this; }
+    stroke() { return this; }
+    removeFromParent() { this.parent.removeChildAt(this.parent.children.indexOf(this)); }
+    destroy() {}
+  }
+  class Text {
+    anchor = { set() {} };
+    position = { set() {} };
+    destroy() {}
+  }
+  const layer = {
+    children: [],
+    addChild(child) { this.children.push(child); child.parent = this; },
+    removeChildAt(index) { this.children.splice(index, 1); },
+  };
+  const getVisibleBounds = (width, height, { x, y, k }) => ({
+    minX: -x / k, minY: -y / k, maxX: (width - x) / k, maxY: (height - y) / k,
+  });
+  const source = (await readFile(path.join(root, 'src', 'pixi-grid.ts'), 'utf8'))
+    .replace(/^import .*\r?\n/gm, '').replaceAll('export function ', 'function ');
+  const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const dependencies = { Graphics, Text, getVisibleBounds, ...grid };
+  const updateGrid = new Function(...Object.keys(dependencies), `${compiled}\n return updateGrid;`)(...Object.values(dependencies));
+  const nodes = [{ get x() { tally.nodeReads++; return 0; }, y: 0 }];
+  const update = (k, x, opts = {}) => updateGrid(layer, 640, 480, {
+    gridVis: true, gridMode: 'dot', axisVis: false, axisTicks: true, gridSp: 30, gridWidth: 0.5,
+    nodes, transform: { x, y: 200, k }, ...opts,
+  });
+
+  for (const x of [25, 43, 80, 145, 340]) {
+    update(.24, x);
+    update(.59, x, { gridVis: false });
+  }
+  assert.deepEqual(tally, { allocations: 0, clears: 0, nodeReads: 0 });
+
+  update(.59, 300);
+  const visible = layer.children[0].dots;
+  assert.ok(visible.length > 5);
+  assert.ok(layer.children.some(child => child instanceof Text));
+  const painted = { ...tally };
+  update(.24, 300);
+  update(.24, 367);
+  assert.equal(layer.children.length, 0, 'leave neither graphics nor old tick labels in the overview');
+  assert.deepEqual(tally, painted);
+
+  update(.24, 367, { axisVis: true });
+  assert.deepEqual(layer.children[0].dots, [[0, 0]]);
+  assert.equal(tally.nodeReads, painted.nodeReads, 'an origin marker does not need node influence');
+  update(.59, 300);
+  assert.deepEqual(layer.children[0].dots, visible);
+});

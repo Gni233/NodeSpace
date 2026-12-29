@@ -11,3 +11,9 @@ release/
 *.dat
 *.bin
 .DS_Store
+
+# Local editor settings and scratch data
+android/.idea/
+android/local.properties
+*.bak
+mcp-server/test-data/

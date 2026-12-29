@@ -9,6 +9,12 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const { buildWorkbenchCover } = await import('data:text/javascript;base64,' + Buffer.from(compiled).toString('base64'));
+const morphSource = await readFile(new URL('../src/workbench-morph.ts', import.meta.url), 'utf8');
+const morph = ts.transpileModule(morphSource, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const { animateWorkbenchCoverNodes, watchWorkbenchEntryInterruption, WORKBENCH_MORPH_DURATION } =
+  await import('data:text/javascript;base64,' + Buffer.from(morph).toString('base64'));
 
 const graph = (nodes, edges = [], settings) => ({ nodes, edges, groups: [], settings });
 const within = value => Number.isFinite(value) && value >= 0 && value <= 1;
@@ -24,7 +30,8 @@ test('captions overlay the full artwork and the gallery staggers card heights by
   assert.match(caption, /position: absolute;/);
   assert.doesNotMatch(caption, /background/);
   assert.match(gallery, /largerRow = index % rows/);
-  assert.match(gallery, /row === largerRow \? 'minmax\(0, 1\.45fr\)' : 'minmax\(0, 1fr\)'/);
+  assert.match(gallery, /FEATURED_ROW_WEIGHT = 1\.45/);
+  assert.match(gallery, /row === largerRow \? FEATURED_ROW_WEIGHT : 1/);
 });
 
 test('keeps heading levels and real links in the simplified layout', () => {
@@ -92,11 +99,6 @@ test('large sparse graphs retain a well-spaced sample and real topology within o
 });
 
 test('cover nodes follow the expansion clock and keep their edge endpoints attached', async t => {
-  const moduleSource = await readFile(new URL('../src/workbench-morph.ts', import.meta.url), 'utf8');
-  const js = ts.transpileModule(moduleSource, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  const { animateWorkbenchCoverNodes, WORKBENCH_MORPH_DURATION } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
   const cover = buildWorkbenchCover(graph(
     [{ id: 'a', x: 0, y: 20 }, { id: 'b', x: 100, y: 20 }, { id: 'hidden', x: 0, y: 100 }],
     [{ source: 'a', target: 'b' }, { source: 'a', target: 'hidden' }],
@@ -112,11 +114,12 @@ test('cover nodes follow the expansion clock and keep their edge endpoints attac
     querySelectorAll: () => circles,
     querySelector: () => ({}),
   };
-  const surface = { style: {}, querySelector: () => preview };
+  const surface = { style: {}, querySelector: selector => selector === '.ns-home-cover-map' ? preview : null };
   const layer = {
     isConnected: true, getBoundingClientRect: () => ({ left: 3, top: 4 }),
     append(map) { this.map = map; },
   };
+  const reducedMotion = { matches: false };
   const frames = [];
   const savedGlobals = new Map();
   const mocks = {
@@ -126,6 +129,7 @@ test('cover nodes follow the expansion clock and keep their edge endpoints attac
       append(element) { this.children.push(element); },
     }) },
     getComputedStyle: () => ({ fill: '#553015', stroke: '#553015', strokeWidth: '.48px', opacity: '.43' }),
+    matchMedia: () => reducedMotion,
     requestAnimationFrame: callback => frames.push(callback),
   };
   for (const [key, value] of Object.entries(mocks)) {
@@ -169,4 +173,79 @@ test('cover nodes follow the expansion clock and keep their edge endpoints attac
   assert.deepEqual([Number(b.cx), Number(b.cy), Number(b.r)], [623, 378, 13]);
   assert.equal(ab.y2, b.cy);
   assert.equal(Number(hidden.opacity), 0);
+
+  expansion.currentTime = 0;
+  const returning = animateWorkbenchCoverNodes(layer, surface, cover, id => end.get(id) ?? null, expansion, true);
+  assert.ok(returning);
+  const [returnEdge, , returnA, returnB, returnHidden] = layer.map.children.map(element => element.attributes);
+  assert.deepEqual([Number(returnA.cx), Number(returnA.cy), Number(returnA.r)], [527, 286, 11]);
+  assert.equal(Number(returnHidden.opacity), 0);
+  expansion.currentTime = WORKBENCH_MORPH_DURATION / 2;
+  frames.shift()();
+  assert.ok(Number(returnA.cx) > start && Number(returnA.cx) < end.get('a').x);
+  assert.equal(returnEdge.x1, returnA.cx);
+  assert.equal(returnEdge.x2, returnB.cx);
+  expansion.currentTime = WORKBENCH_MORPH_DURATION;
+  frames.shift()();
+  await returning;
+  assert.equal(Number(returnA.cx), start);
+  assert.equal(Number(returnHidden.opacity), 1);
+
+  let completedAnimations = 0;
+  layer.getAnimations = ({ subtree }) => {
+    assert.equal(subtree, true);
+    return [WORKBENCH_MORPH_DURATION, 155, Infinity].map(endTime => ({
+      playbackRate: 1,
+      effect: { getComputedTiming: () => ({ endTime }) },
+      finish() {
+        assert.ok(Number.isFinite(endTime));
+        completedAnimations++;
+      },
+    }));
+  };
+  expansion.currentTime = 40;
+  const interrupted = animateWorkbenchCoverNodes(layer, surface, cover, id => end.get(id) ?? null, expansion, true);
+  assert.ok(interrupted);
+  reducedMotion.matches = true;
+  frames.shift()();
+  await interrupted;
+  assert.equal(completedAnimations, 2);
+  assert.equal(Number(layer.map.children[2].attributes.cx), start);
+  assert.equal(frames.length, 0);
+});
+
+test('resize, reduced motion and an explicit return interrupt both entry overlays exactly once', t => {
+  const browser = new EventTarget();
+  const motion = Object.assign(new EventTarget(), { matches: false });
+  for (const [key, value] of Object.entries({ window: browser, matchMedia: () => motion })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
+
+  for (const change of ['resize', 'motion', 'already reduced', 'return', 'already returned', 'finished normally']) {
+    motion.matches = change === 'already reduced';
+    const effects = [];
+    const layer = {
+      getAnimations({ subtree }) {
+        assert.equal(subtree, true);
+        return [{ cancel() { effects.push('cancel'); } }];
+      },
+      remove() { effects.push('remove'); },
+    };
+    const returned = new AbortController();
+    if (change === 'already returned') returned.abort();
+    const interruption = watchWorkbenchEntryInterruption(layer, () => effects.push('departure'), returned.signal);
+    if (change === 'motion') motion.dispatchEvent(new Event('change'));
+    if (change === 'return') returned.abort();
+    if (change === 'finished normally') interruption.abort();
+    browser.dispatchEvent(new Event('resize'));
+    motion.dispatchEvent(new Event('change'));
+    returned.abort();
+    assert.equal(interruption.signal.aborted, true);
+    assert.deepEqual(effects, change === 'finished normally' ? [] : ['cancel', 'remove', 'departure']);
+  }
 });

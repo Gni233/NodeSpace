@@ -9,6 +9,8 @@ const compile = source => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const main = ts.createSourceFile('main.ts', await readFile(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.ES2022, true);
+const comparisonSource = await readFile(new URL('../src/search-comparison-view.ts', import.meta.url), 'utf8');
+const { frameSearchComparison } = await import(`data:text/javascript;base64,${Buffer.from(compile(comparisonSource)).toString('base64')}`);
 
 function closure(name, context) {
   let declaration;
@@ -45,6 +47,7 @@ function fixture(offsetX = 0, offsetY = 0) {
   };
   context.syncEditorShellGeometry = closure('syncEditorShellGeometry', context);
   context.graphTopClearance = closure('graphTopClearance', context);
+  context.graphFramingInsets = closure('graphFramingInsets', context);
   const pane = { index: 0, pixi: { viewport, app: { canvas: { getBoundingClientRect: () => rectangle(offsetX, offsetY, 408, 812) } } } };
   return { context, pane, calls, fit: closure('fitPaneNodes', context) };
 }
@@ -118,16 +121,71 @@ test('a visible mobile dock reserves its space without constraining a hidden doc
   assert.ok(f.calls[1].scale > f.calls[0].scale);
 });
 
+const comparisonNode = (x, y, halfWidth = 37, halfHeight = 25) => ({
+  x, y, bounds: { left: x - halfWidth, top: y - halfHeight, right: x + halfWidth, bottom: y + halfHeight },
+});
+
+function insideComparisonFrame(node, view, viewport) {
+  const x = point => (point - view.centerX) * view.scale + viewport.width / 2;
+  const y = point => (point - view.centerY) * view.scale + viewport.height / 2;
+  return x(node.bounds.left) >= viewport.frame.left - 1e-6 && x(node.bounds.right) <= viewport.frame.right + 1e-6
+    && y(node.bounds.top) >= viewport.frame.top - 1e-6 && y(node.bounds.bottom) <= viewport.frame.bottom + 1e-6;
+}
+
+test('comparison frames a hit and its nearby title with room for controls in a narrow pane', () => {
+  const viewport = { width: 392, height: 680, scale: 1.2, frame: { left: 28, top: 108, right: 358, bottom: 588 } };
+  const hit = comparisonNode(0, 0), neighbor = comparisonNode(294, -160);
+  const view = frameSearchComparison(hit, [neighbor], viewport, 18);
+  assert.ok(view.scale >= 11 / 18 && view.scale < viewport.scale);
+  assert.ok(insideComparisonFrame(hit, view, viewport));
+  assert.ok(insideComparisonFrame(neighbor, view, viewport));
+  const focusX = -view.centerX * view.scale + viewport.width / 2;
+  assert.ok(focusX >= viewport.frame.left + (viewport.frame.right - viewport.frame.left) * .26 - 1e-6);
+});
+
+test('far links of a dense hub cannot make the comparison unreadable or move it away from nearby links', () => {
+  const viewport = { width: 560, height: 680, scale: .1, frame: { left: 30, top: 94, right: 522, bottom: 639 } };
+  const hit = comparisonNode(25000, -91000);
+  const nearby = Array.from({ length: 12 }, (_, index) => {
+    const angle = index * Math.PI / 6;
+    return comparisonNode(hit.x + 180 * Math.sin(angle), hit.y + 190 * Math.cos(angle));
+  });
+  const distant = Array.from({ length: 18 }, (_, index) => comparisonNode(hit.x - 3000 - index * 220, hit.y - 2400));
+  const view = frameSearchComparison(hit, [...distant, ...nearby], viewport, 15);
+  assert.deepEqual(view, frameSearchComparison(hit, nearby, viewport, 15));
+  assert.ok(view.scale >= 11 / 15);
+  assert.ok([hit, ...nearby].every(node => insideComparisonFrame(node, view, viewport)));
+});
+
+test('comparison framing respects a locked node center and retains isolated hits', () => {
+  const viewport = { width: 430, height: 640, scale: .25, frame: { left: 25, top: 88, right: 395, bottom: 560 }, centerLocked: true };
+  const hit = comparisonNode(780, -122), nearby = comparisonNode(hit.x + 188, hit.y + 140);
+  const view = frameSearchComparison(hit, [nearby], viewport, 15);
+  assert.equal(view.centerX, hit.x);
+  assert.equal(view.centerY, hit.y);
+  assert.ok(insideComparisonFrame(nearby, view, viewport));
+  const isolated = frameSearchComparison(hit, [], { ...viewport, centerLocked: false }, 15);
+  assert.ok(insideComparisonFrame(hit, isolated, viewport));
+  assert.equal(isolated.scale, 11 / 15);
+});
+
 test('opening another graph uses its own framing before the canvas is revealed', () => {
   const f = fixture(), nodes = fiveIdeas('node');
   f.context.panePixi = pane => pane.pixi;
-  f.context.restoreVaultViewportForPane = (_, id) => id === 'vault-space:Ideas';
+  f.context.PANE_LEFT = 0;
+  f.context.paneViewportTabs = new WeakMap();
+  f.context.spaceViewportKey = (pane, id) => JSON.stringify([pane.index, id]);
+  f.context.spaceViewportMemory = { load: key => key === '[0,"Recent.json"]' ? { centerX: 7, centerY: -15, scale: 1.8 } : null };
+  f.context.vaultViewportMemory = { load: id => id === 'vault-space:Ideas' ? { centerX: 18, centerY: 4, scale: .9 } : null };
   const restore = closure('restorePaneOpeningViewport', f.context);
 
   assert.equal(restore(f.pane, 'vault-space:Ideas'), true);
-  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.calls.splice(0), [['zoom', .9], ['center', 18, 4]]);
+  assert.equal(restore(f.pane, 'Recent.json'), true);
+  assert.deepEqual(f.calls.splice(0), [['zoom', 1.8], ['center', 7, -15]]);
   assert.equal(restore(f.pane, 'Another.json'), false);
   assert.deepEqual(f.calls.splice(0), [['zoom', 1], ['center', 0, 0]]);
+  assert.equal(f.context.paneViewportTabs.get(f.pane), 'Another.json');
 
   f.fit(f.pane, nodes);
   const destination = f.calls.pop();
@@ -148,9 +206,18 @@ test('a new graph load invalidates older callbacks and stops the old camera moti
   const other = { index: 1, fileName: 'other.json', search: 'unaffected' };
   const context = {
     PANE_LEFT: 0, paneGraphLoads: new WeakMap(),
-    vaultViewportSaveTimers: new WeakMap([[pane, 3]]),
+    focusedPaneIndex: 0, imagePreviews: { sync() {} },
+    manualNotePreview: { pane },
+    closeManualNotePreview() { calls.push('close note'); context.manualNotePreview = null; },
+    clearPaneMedia: owner => calls.push(['clear media', owner]),
+    resetWordSea: owner => calls.push(['reset word sea', owner]),
+    overviewOwner: { pane }, clearOverviewTravel: () => calls.push('restore overview origin'),
+    tidyPreview: null,
+    graphPathSession: { pane },
+    closeGraphPath(restore) { calls.push(['close path', restore]); context.graphPathSession = null; },
+    paneViewportSaveTimers: new WeakMap([[pane, 3]]), paneViewportTabs: new WeakMap([[pane, 'old.json']]),
     clearTimeout: id => calls.push(['clear timeout', id]),
-    saveVaultViewportForPane: owner => calls.push(['save', owner]),
+    saveSpaceViewportForPane: owner => calls.push(['save', owner]),
     paneLoadedTab: owner => owner.fileName,
     panePixi: owner => owner === pane ? { viewport: { plugins: {
       remove: name => calls.push(['remove', name]), reset: () => calls.push('stop inertia'),
@@ -161,7 +228,7 @@ test('a new graph load invalidates older callbacks and stops the old camera moti
   const begin = closure('beginPaneGraphLoad', context);
   const first = begin(pane, 'next.json');
   assert.deepEqual(calls, [
-    ['clear timeout', 3], ['save', pane], ['clear timeout', 4], 'cancel layout', ['remove', 'animate'],
+    'close note', ['clear media', pane], ['reset word sea', pane], ['close path', true], 'restore overview origin', ['clear timeout', 3], ['save', pane], ['clear timeout', 4], 'cancel layout', ['remove', 'animate'],
     'stop inertia', ['cancel frame', 10],
   ]);
   assert.equal(pane.selNode, null);

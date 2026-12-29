@@ -2,12 +2,6 @@ import { Z_MOBILE_TOOLBAR, V } from './layout-constants';
 import { isCapacitor } from './fs-mobile';
 import { MobileToolbarGesture } from './mobile-toolbar-gesture';
 
-const isTouchDevice = (): boolean => {
-  if (isCapacitor()) return true;
-  if (window.innerWidth < 820) return true;
-  return matchMedia('(any-pointer: coarse)').matches;
-};
-
 export interface MobileToolbarSelectionState {
   /** Whether one card/node is selected and can be opened or entered. */
   hasSelection: boolean;
@@ -37,6 +31,9 @@ export interface MobileToolbarCallbacks {
   toggleLinkMode: () => boolean;
   toggleBoxSelectMode: () => boolean;
   getLinkActive: () => boolean;
+  getLinkSourceLabel: () => string | null;
+  getRelationCaptionAction: () => string | null;
+  editRelationCaption: () => void;
   getBoxSelectActive: () => boolean;
   getBoxSelectEnabled: () => boolean;
   canUndo: () => boolean;
@@ -126,6 +123,16 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
   const undoBtn = makeBtn('↩', '撤销', () => runAndSync(callbacks.undo), '撤销');
   const linkBtn = makeBtn('↔', '连线模式', () => runAndSync(callbacks.toggleLinkMode), '连线');
   linkBtn.setAttribute('aria-pressed', 'false');
+  const linkLabel = linkBtn.querySelector<HTMLElement>('.fg-mobile-action-label')!;
+  const linkStatus = document.createElement('div');
+  linkStatus.className = 'fg-mobile-link-status';
+  linkStatus.setAttribute('role', 'status');
+  linkStatus.hidden = true;
+  const relationAction = document.createElement('button');
+  relationAction.type = 'button';
+  relationAction.className = 'fg-mobile-relation-action';
+  relationAction.hidden = true;
+  relationAction.onclick = () => runAndSync(callbacks.editRelationCaption);
   const fitBtn = makeBtn('◎', '适配全部节点', () => runAndSync(callbacks.fitView), '全览');
   const moreBtn = makeBtn('⋯', '更多操作', () => setMenuOpen(!menuOpen), '更多');
   moreBtn.setAttribute('aria-haspopup', 'menu');
@@ -186,7 +193,7 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
 
   menu.append(openBtn, redoBtn, boxBtn);
   menu.append(raiseHeadingBtn, lowerHeadingBtn);
-  bar.append(createBtn, undoBtn, linkBtn, fitBtn, moreBtn, menu);
+  bar.append(createBtn, undoBtn, linkBtn, fitBtn, moreBtn, linkStatus, relationAction, menu);
 
   let menuOpen = false;
   const setMenuOpen = (open: boolean) => {
@@ -212,7 +219,23 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
     createBtn.title = createLabel;
     createBtn.setAttribute('aria-label', createLabel);
 
-    setToggleState(linkBtn, callbacks.getLinkActive());
+    const linking = callbacks.getLinkActive();
+    const source = linking ? callbacks.getLinkSourceLabel() : null;
+    const status = !linking ? '' : source ? `从「${source}」连线` : '点一个节点作为起点';
+    setToggleState(linkBtn, linking);
+    const linkAction = linking ? '取消连线' : '连线模式';
+    if (linkBtn.title !== linkAction) {
+      linkBtn.title = linkAction;
+      linkBtn.setAttribute('aria-label', linkAction);
+      linkLabel.textContent = linking ? '取消' : '连线';
+    }
+    if (linkStatus.textContent !== status) linkStatus.textContent = status;
+    linkStatus.hidden = !linking;
+    bar.classList.toggle('is-linking', linking);
+    const action = linking ? null : callbacks.getRelationCaptionAction();
+    if (action && relationAction.textContent !== action) relationAction.textContent = action;
+    relationAction.hidden = !action;
+    bar.classList.toggle('has-relation-action', Boolean(action));
     const boxActive = callbacks.getBoxSelectActive();
     boxBtn.setAttribute('aria-checked', String(boxActive));
     boxBtn.style.background = boxActive ? 'var(--fg-accent,#5B8FF9)' : '';
@@ -243,10 +266,13 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
     bar.style.top = `${top}px`;
     bar.style.bottom = 'auto';
     bar.style.transform = 'none';
+    bar.classList.toggle('is-link-status-below', top < bounds.top + 46);
   };
 
+  const touchPointer = matchMedia('(any-pointer: coarse)');
   const updateViewport = () => {
-    const visible = isTouchDevice();
+    const desktop = Boolean((window as Window & { electronAPI?: unknown }).electronAPI);
+    const visible = isCapacitor() || touchPointer.matches || (!desktop && window.innerWidth < 820);
     document.documentElement.classList.toggle('has-mobile-toolbar', visible);
     bar.style.display = visible ? 'flex' : 'none';
     if (!visible) {
@@ -328,6 +354,7 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', updateViewport);
   window.addEventListener('orientationchange', updateViewport);
+  touchPointer.addEventListener('change', updateViewport);
   window.visualViewport?.addEventListener('resize', updateViewport);
   window.visualViewport?.addEventListener('scroll', updateViewport);
   updateViewport();
@@ -342,6 +369,7 @@ export function createMobileToolbar(callbacks: MobileToolbarCallbacks): MobileTo
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('resize', updateViewport);
     window.removeEventListener('orientationchange', updateViewport);
+    touchPointer.removeEventListener('change', updateViewport);
     window.visualViewport?.removeEventListener('resize', updateViewport);
     window.visualViewport?.removeEventListener('scroll', updateViewport);
     document.documentElement.classList.remove('has-mobile-toolbar');

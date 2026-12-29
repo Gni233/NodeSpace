@@ -70,6 +70,33 @@ test('Obsidian parser keeps concrete links and ignores examples, metadata, and e
   assert.ok(links.every(link => link.sourceHeading === '观察'));
 });
 
+test('scanner and projection read balanced, bracketed and encoded Markdown destinations consistently', async () => {
+  const { extractObsidianLinks: extractProjection } = await loadLinks();
+  const { extractObsidianLinks: extractScanner } = require(path.join(root, 'electron', 'vault-service.cjs'));
+  const destinations = [
+    ['[Balanced](./course/file(draft(revision(2))).md#Result%20(notes) "Title with a )")', './course/file(draft(revision(2))).md', 'Result (notes)'],
+    ['[Bracketed](<./course/file ) draft.md#Section two> "Title (two)")', './course/file ) draft.md', 'Section two'],
+    [String.raw`[Escaped](./course/file\(draft\).md#Draft)`, './course/file(draft).md', 'Draft'],
+    ['[Encoded](./course/file%28draft%29.md#Review)', './course/file(draft).md', 'Review'],
+    ['[Plain](./course/file.md#End)', './course/file.md', 'End'],
+  ];
+  const markdown = [
+    ...destinations.slice(0, 3).map(([link]) => link),
+    destinations.slice(3).map(([link]) => link).join(' '),
+    '[Broken](./course/file(draft.md',
+    '[Website](https://example.com/file(draft)) [Unsafe](javascript:example(1))',
+    '```md',
+    '[Example](./course/example(draft).md)',
+    '```',
+  ].join('\n');
+
+  for (const extract of [extractScanner, extractProjection]) {
+    const links = extract(markdown);
+    assert.deepEqual(links.map(link => [link.raw, link.target, link.heading]), destinations);
+    assert.deepEqual(links.map(link => link.line), [1, 2, 3, 4, 4]);
+  }
+});
+
 test('resolution prefers explicit and same-folder canonical files without guessing ambiguous names', async () => {
   const { extractObsidianLinks, resolveObsidianLink } = await loadLinks();
   const index = {
@@ -132,6 +159,24 @@ test('rescanning the Vault updates backlinks when an alias moves to another file
   assert.deepEqual(obsidianBacklinksForPath(current, second.path).map(link => link.source.path), [source.path]);
 });
 
+test('galleries and immediate graph opening share an in-progress backlink lookup', async () => {
+  const { extractObsidianLinks, prepareObsidianBacklinks, obsidianBacklinksForPath } = await loadLinks();
+  const target = note('资料/目标.md', '目标', extractObsidianLinks('[[#段落]]'));
+  const source = note('来源.md', '来源', extractObsidianLinks('[[目标#段落]]'));
+  const snapshot = { notes: [target, source], attachments: [], graphs: [] };
+  const preparing = prepareObsidianBacklinks(snapshot);
+  assert.equal(prepareObsidianBacklinks(snapshot), preparing);
+  const immediate = obsidianBacklinksForPath(snapshot, target.path);
+  assert.deepEqual(immediate.map(link => link.source.path), [source.path]);
+  await preparing;
+  assert.deepEqual(obsidianBacklinksForPath(snapshot, target.path), immediate);
+
+  const linking = note('后来的来源.md', '后来的来源', extractObsidianLinks('[[目标]]'));
+  const updated = { ...snapshot, notes: [target, linking] };
+  await prepareObsidianBacklinks(updated);
+  assert.deepEqual(obsidianBacklinksForPath(updated, target.path).map(link => link.source.path), [linking.path]);
+});
+
 test('Markdown projection creates previewable canonical outlinks, backlinks, embeds, and explicit failures', async () => {
   const [links, vault] = await Promise.all([loadLinks(), loadVault()]);
   const markdown = '# 当前\n\n## 推导\n参见 [[目标#结论]]、![[结构图.png]] 和 [[尚未写下]]。';
@@ -183,5 +228,4 @@ test('explicit Obsidian relationships have their own authoritative visual gramma
   assert.match(main, /比算法观察到的相似关系更权威/);
   assert.match(main, /node\?\._obsidianLinkRole[\s\S]*?playSpacePortalEntryTransition/);
   assert.match(main, /reference\.block \? `\^\$\{reference\.block\}` : reference\.heading/);
-  assert.match(main, /if \(isVaultLocationTabId\(runtime\.fileName\)\) affectedTabs\.add\(runtime\.fileName\)/);
 });

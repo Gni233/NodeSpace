@@ -1,7 +1,9 @@
-import { Container, Graphics, Text, CanvasTextMetrics } from 'pixi.js';
+import { Container, Graphics, Text, CanvasTextMetrics, fontStringFromTextStyle, type TextStyle } from 'pixi.js';
 import type { SemanticCardMetrics } from './layouts/semantic';
+import { COMPACT_FORMULA_TITLE_GAP, NODE_TITLE_VISIBLE_ALPHA, semanticTitleFontSize } from './node-radius';
+import { hierarchyNodeAppearance } from './hierarchy-motion';
 import { semanticBodyDetailAlpha, semanticBodyScale, semanticReferenceBodyDetailAlpha, semanticReferenceBodyScale, WORLD_TEXT_SAMPLING } from './pixi-text-quality';
-import { semanticZoomProfile } from './semantic-zoom';
+import { semanticZoomProfile, type SemanticTitlePriority } from './semantic-zoom';
 import { spacePortalZoomProfile } from './space-navigation';
 
 /** 多彩分级：六级不同色相，以色环黄金角 137.5° 生成长跨距调色盘，各主题偏移不同 */
@@ -102,16 +104,24 @@ export interface NodeSprite {
   circle: Graphics;
   label: Text;
   radius: number;
+  compactCardSize?: Pick<SemanticCardMetrics, 'width' | 'height'>;
+  formulaTitleBounds?: { x: number; y: number; width: number; height: number; scale: number };
+  titleEditing?: boolean;
+  titleExpanded?: boolean;
+  compactTitleSource?: string;
 }
 
 export interface NodeVisualState {
   /** Resolved per-graph font; global font remains a compatibility fallback. */
   fontFamily?: string;
   selected: boolean;
+  routeStop?: boolean;
+  edgeEndpoint?: boolean;
   boxSelected: boolean;
   searchMatch: boolean;
   fixed: boolean;
   fixedHollow: boolean;
+  animateFixed?: boolean;
   collapsed: boolean;
   inFocus: boolean;
   isNew: boolean;
@@ -152,6 +162,7 @@ export interface NodeVisualState {
   structureMemberCount?: number;
   semanticCard?: SemanticCardMetrics & { regionColorIndex?: number };
   semanticZoom?: number;
+  semanticTitlePriority?: SemanticTitlePriority;
   /** Layout animation multiplier, kept separate from semantic zoom alpha. */
   semanticTransitionAlpha?: number;
   /** Read-only content temporarily projected from another graph or Vault view. */
@@ -191,6 +202,7 @@ interface SemanticTitleViewportState {
   selected?: boolean;
   /** Only compact nodes compensate for modest zoom-out; card headers stay fixed. */
   nodeForm?: boolean;
+  priority?: SemanticTitlePriority;
   maxScale?: number;
 }
 
@@ -274,14 +286,17 @@ function updateSpacePortalViewport(sprite: NodeSprite, zoom: number): boolean {
   return changed;
 }
 
-export function updateSemanticViewportDetails(sprite: NodeSprite, zoom: number): boolean {
+export function updateSemanticViewportDetails(sprite: NodeSprite, zoom: number, profile = semanticZoomProfile(zoom)): boolean {
   let changed = updateSemanticBodyViewport(sprite, zoom);
   changed = updateSpacePortalViewport(sprite, zoom) || changed;
-  const profile = semanticZoomProfile(zoom);
   const title = (sprite as any)._semanticTitleViewport as SemanticTitleViewportState | undefined;
   if (title) {
-    const alpha = title.baseAlpha * (title.selected ? 1 : profile.titleAlpha);
-    const visible = alpha > 0.015;
+    const zoomAlpha = title.priority === 'neighbor' ? profile.neighborTitleAlpha
+      : title.priority === 'branch' ? profile.branchTitleAlpha
+      : title.priority === 'detail' ? profile.detailTitleAlpha
+      : profile.titleAlpha;
+    const alpha = title.baseAlpha * (title.selected ? 1 : zoomAlpha);
+    const visible = alpha > NODE_TITLE_VISIBLE_ALPHA;
     changed ||= Math.abs(sprite.label.alpha - alpha) > 0.001 || sprite.label.visible !== visible;
     sprite.label.alpha = alpha;
     sprite.label.visible = visible;
@@ -303,8 +318,32 @@ export function updateSemanticViewportDetails(sprite: NodeSprite, zoom: number):
 
 export function updateSemanticBodiesForViewport(sprites: Iterable<NodeSprite>, zoom: number): boolean {
   let changed = false;
-  for (const sprite of sprites) changed = updateSemanticViewportDetails(sprite, zoom) || changed;
+  const profile = semanticZoomProfile(zoom);
+  for (const sprite of sprites) changed = updateSemanticViewportDetails(sprite, zoom, profile) || changed;
   return changed;
+}
+
+/** Keep an extra strip of compact nodes ready just outside the visible canvas. */
+export function updateNodeViewportCulling(
+  sprites: Iterable<NodeSprite>,
+  width: number,
+  height: number,
+  transform: { x: number; y: number; k: number },
+): void {
+  for (const { container, compactCardSize, radius } of sprites) {
+    if (!compactCardSize) {
+      container.culled = false;
+      continue;
+    }
+    // Give already-drawn nodes extra room before unloading them near an edge.
+    const margin = container.culled ? 48 : 96;
+    const x = transform.x + container.x * transform.k;
+    const y = transform.y + container.y * transform.k;
+    const halfWidth = (Math.max(compactCardSize.width / 2, radius * 1.6) + 18) * Math.abs(transform.k * container.scale.x);
+    const halfHeight = (Math.max(compactCardSize.height / 2, radius * 1.6) + 30) * Math.abs(transform.k * container.scale.y);
+    container.culled = x + halfWidth < -margin || x - halfWidth > width + margin
+      || y + halfHeight < -margin || y - halfHeight > height + margin;
+  }
 }
 
 let _nodeFontFamily = 'system-ui, -apple-system, sans-serif';
@@ -334,6 +373,38 @@ export function fitCompactNodeTitle(value: string, width: number, measure: (valu
   }
   if (line) lines.push(line);
   return lines.join('\n');
+}
+
+let compactTitleContext: CanvasRenderingContext2D | undefined;
+let compactTitleFont = '';
+const compactTitleLineWidths = new Map<string, Map<string, number>>();
+
+function measureCompactTitleLine(style: TextStyle): (value: string) => number {
+  const measurePixi = (value: string) => CanvasTextMetrics.measureText(value, style, undefined, false).width;
+  if (style.letterSpacing || style.stroke || style.dropShadow || style.tagStyles) return measurePixi;
+  const context = compactTitleContext ??= document.createElement('canvas').getContext('2d') ?? undefined;
+  if (!context) return measurePixi;
+  const font = fontStringFromTextStyle(style);
+  let widths = compactTitleLineWidths.get(font);
+  if (!widths) {
+    if (!compactTitleLineWidths.size) queueMicrotask(() => compactTitleLineWidths.clear());
+    widths = new Map();
+    compactTitleLineWidths.set(font, widths);
+  }
+  // Inline prefixes need only the same advance and ink width used by Pixi.
+  // Drop the shared widths after this draw so a newly loaded font is remeasured.
+  return value => {
+    const cached = widths.get(value);
+    if (cached !== undefined) return cached;
+    if (compactTitleFont !== font) {
+      context.font = font;
+      compactTitleFont = font;
+    }
+    const metrics = context.measureText(value);
+    const width = Math.max(metrics.width, (metrics.actualBoundingBoxLeft ?? 0) + (metrics.actualBoundingBoxRight ?? 0));
+    widths.set(value, width);
+    return width;
+  };
 }
 
 export function createNodeSprite(
@@ -377,15 +448,16 @@ export function updateNodePosition(sprite: NodeSprite, x: number, y: number) {
 }
 
 /** Animate _fixedAnim toward target value */
-function animateFixedAnim(sprite: NodeSprite, target: number) {
+function animateFixedAnim(sprite: NodeSprite, target: number, animate = true) {
   if (sprite.container.destroyed) return;
   const sn = sprite as any;
-  if (sn._fixedAnimTarget === target) return;
+  const immediate = !animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (sn._fixedAnimTarget === target && !immediate) return;
   sn._fixedAnimTarget = target;
 
   // 终止旧动画
   if (sn._fixedAnimRaf) cancelAnimationFrame(sn._fixedAnimRaf);
-  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+  if (immediate) {
     sn._fixedAnim = target;
     sn._fixedAnimRaf = null;
     return;
@@ -427,18 +499,11 @@ function applyHierarchyNodeTransform(sprite: NodeSprite, state: NodeVisualState,
     return;
   }
 
-  if (state.expanding != null) {
-    const t = state.expanding;
-    motion._hierarchyScale = Math.max(0.01, 1 - (1 - t) ** 3);
-    container.alpha = t;
-  } else {
-    const t = Math.min(1, state.collapsing! / 0.65);
-    motion._hierarchyScale = t < 0.15
-      ? 1 + t / 0.15 * 0.12
-      : Math.max(0.01, 1.12 * (1 - ((t - 0.15) / 0.85) ** 3));
-    container.alpha = Math.max(0, 1 - t * t);
-  }
-  container.scale.set(motion._hierarchyScale);
+  const expanding = state.expanding != null;
+  const { scale, alpha: motionAlpha } = hierarchyNodeAppearance(expanding ? 'expand' : 'collapse', state.expanding ?? state.collapsing!);
+  motion._hierarchyScale = scale;
+  container.scale.set(scale);
+  container.alpha = motionAlpha;
 }
 
 export function applyNodeVisual(
@@ -448,6 +513,8 @@ export function applyNodeVisual(
   labelSize: number,
   state: NodeVisualState
 ) {
+  sprite.compactCardSize = state.semanticCard?.form === 'node' ? state.semanticCard : undefined;
+  sprite.compactTitleSource = sprite.compactCardSize ? String(sprite.label.text || '') : undefined;
   const fontFamily = state.fontFamily?.trim() || readFontFamily();
   sprite.label.style.fontFamily = fontFamily;
   // 节点固定状态过渡动画：首次渲染也从 0 起跳，保证动画可见
@@ -466,16 +533,21 @@ export function applyNodeVisual(
     oldDotsLabel.destroy();
     sn._collapseDots = null;
   }
-  if (sn._fixedAnimTarget !== (state.fixed ? 1 : 0)) {
-    if (sn._fixedAnim === undefined) sn._fixedAnim = 0;
-    animateFixedAnim(sprite, state.fixed ? 1 : 0);
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  const fixedTarget = state.fixed ? 1 : 0;
+  const animateFixed = !reducedMotion && state.animateFixed !== false;
+  if (sn._fixedAnimTarget === undefined) {
+    // A mounted sprite starts with the saved pin state. Only a later change animates.
+    sn._fixedAnimTarget = fixedTarget;
+    sn._fixedAnim = fixedTarget;
+  } else if (sn._fixedAnimTarget !== fixedTarget || (!animateFixed && (sn._fixedAnim !== fixedTarget || sn._fixedAnimRaf))) {
+    animateFixedAnim(sprite, fixedTarget, animateFixed);
   }
   const { circle, container, radius } = sprite;
   const r = radius;
   const alpha = state.inFocus ? 1 : 0.15;
   const surface = state.surfaceColor ?? (labelColor > 0x7f7f7f ? 0x252119 : 0xfbf8f0);
   const resourceKind = state.spaceReferenceKind || state.mediaType || state.resourceReferenceKind || state.vaultResourceKind;
-  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
   // Media identity is a compact badge attached to the card/node silhouette.
   // It remains visible while the reader is open, using the accent ring as its
@@ -624,9 +696,10 @@ export function applyNodeVisual(
         circle.circle(0, 0, nodeRadius)
           .stroke({ color: state.groupColor!, width: 2, alpha: focusAlpha });
       }
-      if (state.selected && !state.boxSelected) {
+      if ((state.selected || state.routeStop || state.edgeEndpoint) && !state.boxSelected) {
         circle.circle(0, 0, nodeRadius + 5)
-          .stroke({ color: state.accentColor, width: 1.5, alpha: focusAlpha });
+          .stroke({ color: state.accentColor, width: state.selected ? 1.5 : 1.15,
+            alpha: focusAlpha * (state.selected ? 1 : state.routeStop ? .7 : .56) });
       }
       if (state.boxSelected) {
         circle.circle(0, 0, nodeRadius + 1)
@@ -661,19 +734,22 @@ export function applyNodeVisual(
       drawProjectionBadge(nodeRadius * 0.72, -nodeRadius * 0.72, Math.max(4.5, nodeRadius * 0.38), tint, focusAlpha);
 
       sprite.label.anchor.set(0.5, 0);
-      sprite.label.position.set(0, nodeRadius + 3);
-      sprite.label.style.fontSize = Math.max(11, Math.min(15, labelSize));
+      const titleY = nodeRadius + (card.formulaTitle ? COMPACT_FORMULA_TITLE_GAP : 3);
+      sprite.label.position.set(0, titleY);
+      sprite.label.style.fontSize = semanticTitleFontSize(labelSize, 'node');
       sprite.label.style.fontWeight = state.selected || state.boxSelected ? '600' : '400';
       sprite.label.style.fontFamily = fontFamily;
       const titleSize = Number(sprite.label.style.fontSize);
       const titleWidth = Math.max(30, width - 10);
       const titleSource = String(sprite.label.text || '');
       const titleKey = JSON.stringify([titleSource, titleWidth, titleSize, sprite.label.style.fontFamily, sprite.label.style.fontWeight, state.selected]);
-      if (sn._compactTitleCache?.key !== titleKey) {
-        sn._compactTitleCache = { key: titleKey, text: fitCompactNodeTitle(titleSource, titleWidth,
-          value => CanvasTextMetrics.measureText(value, sprite.label.style, undefined, false).width, state.selected) };
+      if (!card.formulaTitle) {
+        if (sn._compactTitleCache?.key !== titleKey) {
+          sn._compactTitleCache = { key: titleKey, text: fitCompactNodeTitle(titleSource, titleWidth,
+            measureCompactTitleLine(sprite.label.style), state.selected) };
+        }
+        sprite.label.text = sn._compactTitleCache.text;
       }
-      sprite.label.text = sn._compactTitleCache.text;
       sprite.label.style.lineHeight = titleSize + 2;
       sprite.label.style.align = 'center';
       sprite.label.style.wordWrap = false;
@@ -683,13 +759,17 @@ export function applyNodeVisual(
         baseAlpha: focusAlpha * (state.semanticTransitionAlpha ?? 1),
         selected: state.selected,
         nodeForm: true,
-        // Fit within the compositor's reserved label width plus half its
-        // neighbour gap. Long headings must not grow across nearby ideas.
-        maxScale: Math.max(1, Math.min(1.5, (width + 16)
-          / Math.max(1, sprite.label.width / Math.max(0.01, sprite.label.scale.x)),
-        // Only the active title may use half the surrounding vertical gap.
-        state.selected ? (height / 2 - nodeRadius - 3 + 16)
-          / ((titleSize + 2) * String(sprite.label.text).split('\n').length) : 1.5)),
+        priority: state.edgeEndpoint || state.routeStop ? 'neighbor'
+          : state.searchMatch ? undefined : state.semanticTitlePriority,
+        // Formula titles use their measured cell. Plain titles may borrow
+        // half of the neighbour gap for selection and zoom legibility.
+        maxScale: card.formulaTitle
+          ? Math.max(1, Math.min(1.5, titleWidth / card.formulaTitle.width,
+            (height / 2 - titleY) / card.formulaTitle.height))
+          : Math.max(1, Math.min(1.5, (width + 16)
+            / Math.max(1, sprite.label.width / Math.max(0.01, sprite.label.scale.x)),
+            state.selected ? (height / 2 - nodeRadius - 3 + 16)
+              / ((titleSize + 2) * String(sprite.label.text).split('\n').length) : 1.5)),
       } satisfies SemanticTitleViewportState;
       (sprite as any)._semanticMode = true;
       updateSemanticViewportDetails(sprite, state.semanticZoom ?? 1);
@@ -710,25 +790,27 @@ export function applyNodeVisual(
     const hasKindMarker = card.kind === 'task' || card.kind === 'question' || card.kind === 'private';
     const titleLines = (card.titleLines || 1) > 1 ? 2 : 1;
     const titleLineHeight = 18;
-    const headerHeight = titleLines * titleLineHeight + 16;
+    const titleHeight = card.formulaTitle ? Math.max(titleLineHeight, card.formulaTitle.height) : titleLines * titleLineHeight;
+    const headerHeight = titleHeight + 16;
     const hasBody = Boolean(semanticExcerpt || isSpacePortal);
-    const titleY = top + (hasBody ? 10 : Math.max(10, (height - titleLines * titleLineHeight) / 2));
-    const firstTitleLineCenter = titleY + titleLineHeight / 2;
-    const kindMarkerY = hasMediaBadge ? height / 2 - 14 : firstTitleLineCenter;
+    const titleY = top + (hasBody ? 10 : Math.max(10, (height - titleHeight) / 2));
+    const titleMarkerY = titleY + (card.formulaTitle ? titleHeight : titleLineHeight) / 2;
+    const kindMarkerY = hasMediaBadge ? height / 2 - 14 : titleMarkerY;
     const contentInset = state.localContextProxy ? 26 : 17;
     const contentX = left + contentInset;
     const selected = state.selected || state.boxSelected;
     const outlineColor = state.boxSelected ? state.accentAltColor
-      : state.selected || state.searchMatch ? state.accentColor
+      : state.selected || state.searchMatch || state.routeStop || state.edgeEndpoint ? state.accentColor
       : state.groupEdgeOnly ? state.groupColor ?? labelColor : labelColor;
-    const outlineAlpha = selected ? 0.9 : state.searchMatch ? 0.6 : state.groupEdgeOnly ? 0.66 : 0.21;
-    const paperColor = selected || state.searchMatch ? mixColor(surface, outlineColor, selected ? 0.07 : 0.045) : surface;
+    const outlineAlpha = selected ? 0.9 : state.routeStop ? .72 : state.searchMatch ? 0.6
+      : state.edgeEndpoint ? .54 : state.groupEdgeOnly ? 0.66 : 0.21;
+    const paperColor = selected || state.searchMatch || state.routeStop ? mixColor(surface, outlineColor, selected ? 0.07 : 0.045) : surface;
     circle
       .roundRect(left, top, width, height, 10)
       .fill({ color: paperColor, alpha: focusAlpha })
       .stroke({ color: outlineColor, width: selected ? 1.7 : 1, alpha: outlineAlpha * focusAlpha });
     if (!state.localContextProxy) {
-      circle.circle(left + 9, firstTitleLineCenter, 2.1)
+      circle.circle(left + 9, titleMarkerY, 2.1)
         .fill({ color: identityColor, alpha: 0.8 * focusAlpha });
     }
     if (hasBody) {
@@ -752,14 +834,31 @@ export function applyNodeVisual(
 
     sprite.label.anchor.set(0, 0);
     sprite.label.position.set(contentX, titleY);
-    sprite.label.style.fontSize = Math.max(12, Math.min(17, labelSize));
+    sprite.label.style.fontSize = semanticTitleFontSize(labelSize, 'card');
     sprite.label.style.fontWeight = '600';
     sprite.label.style.align = 'left';
     sprite.label.style.wordWrap = true;
     sprite.label.style.breakWords = true;
     sprite.label.style.lineHeight = titleLineHeight;
-    sprite.label.style.wordWrapWidth = width - contentInset - (hasMediaBadge || hasKindMarker ? 35 : 17);
+    const titleWidth = width - contentInset - (hasMediaBadge || hasKindMarker ? 35 : 17);
+    sprite.label.style.wordWrapWidth = titleWidth;
     sprite.label.style.fill = labelColor;
+    if (hasAttachment && !card.formulaTitle) {
+      const source = String(sprite.label.text || '');
+      const key = JSON.stringify([source, titleWidth, titleLines, sprite.label.style.fontSize, fontFamily]);
+      if (sn._mediaCardTitleCache?.key !== key) {
+        const style = sprite.label.style;
+        const lines = CanvasTextMetrics.measureText(source, style, undefined, true).lines;
+        let text = source;
+        if (lines.length > titleLines) {
+          const lastLine = fitCompactNodeTitle(`${lines[titleLines - 1]}…`, titleWidth,
+            value => CanvasTextMetrics.measureText(value, style, undefined, false).width, false);
+          text = [...lines.slice(0, titleLines - 1), lastLine].join('\n');
+        }
+        sn._mediaCardTitleCache = { key, text };
+      }
+      sprite.label.text = sn._mediaCardTitleCache.text;
+    }
     (sprite as any)._semanticTitleViewport = {
       baseAlpha: focusAlpha * (state.semanticTransitionAlpha ?? 1),
       selected: state.selected,
@@ -894,9 +993,9 @@ export function applyNodeVisual(
         focusAlpha,
       } satisfies SpacePortalViewportState;
     }
-    drawMediaBadge(width / 2 - 18, firstTitleLineCenter,
+    drawMediaBadge(width / 2 - 18, titleMarkerY,
       hasAttachment ? 8 : 6.5, hasAttachment ? identityColor : tint, focusAlpha);
-    drawProjectionBadge(left + 13, firstTitleLineCenter, 6.2, tint, focusAlpha);
+    drawProjectionBadge(left + 13, titleMarkerY, 6.2, tint, focusAlpha);
     updateSemanticViewportDetails(sprite, state.semanticZoom ?? 1);
     applyHierarchyNodeTransform(sprite, state, state.dying ? 0.25 : 1, reducedMotion);
     return;
@@ -967,8 +1066,9 @@ export function applyNodeVisual(
   }
 
   // 选中描边 vs 框选描边（使用主题强调色）
-  if (state.selected && !state.boxSelected) {
-    circle.circle(0, 0, r + 5).stroke({ color: state.accentColor, width: 1.5, alpha });
+  if ((state.selected || state.routeStop || state.edgeEndpoint) && !state.boxSelected) {
+    circle.circle(0, 0, r + 5).stroke({ color: state.accentColor, width: state.selected ? 1.5 : 1.15,
+      alpha: alpha * (state.selected ? 1 : state.routeStop ? .7 : .56) });
   }
   if (state.boxSelected) {
     circle.circle(0, 0, r + 1).stroke({ color: state.accentAltColor, width: 2, alpha });

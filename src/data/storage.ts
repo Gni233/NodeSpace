@@ -1,7 +1,9 @@
-import { FileAdapter, FileEntry, joinPath, ok, err, replacePathName } from '../file-adapter';
+import { FileAdapter, FileEntry, joinPath, ok, err, replacePathName, withGraphWriteLocks } from '../file-adapter';
 import { GRAPH_STORAGE_PREFIX } from '../storage-keys';
 import type { SemanticLayoutMemory } from '../layouts/semantic';
 import type { SpaceFragmentDefinition } from '../space-composition';
+import type { OverviewViewpoint } from '../canvas-overview';
+import type { GraphSubsetOrigin } from '../graph-subset-origin';
 export interface GraphSettings {
   linkDist: number;
   labelSize: number;
@@ -34,6 +36,8 @@ export interface GraphSettings {
   gridWidth: number;
   categoryLayout: boolean;
   layoutMode?: string;
+  /** Restores placed coordinates before an explicit restart of the force layout. */
+  forceLayoutPaused?: boolean;
   gridSnap?: boolean;
   partialGridSnap?: boolean;
   nodeColorStyle?: string;
@@ -49,6 +53,8 @@ export interface GraphSettings {
   expandedMedia?: string[];
   /** Derived automatic-layout state. User-dragged coordinates are never copied into it. */
   semanticLayoutMemory?: SemanticLayoutMemory;
+  /** Named camera positions carried with the graph. */
+  overviewViewpoints?: OverviewViewpoint[];
   /** Automatic layout defaults to nodes; reading and adaptive cards are optional. */
   semanticCardDensity?: 'full' | 'mixed' | 'nodes';
   /** Per-node overrides layered over semanticCardDensity. */
@@ -57,6 +63,8 @@ export interface GraphSettings {
   sourceMode?: 'vault-readonly';
   /** Named, live views over subsets of this graph. */
   spaceFragments?: Record<string, SpaceFragmentDefinition>;
+  /** Source file and node identities recorded by Save subset. */
+  subsetOrigin?: GraphSubsetOrigin;
   /** Read-only counts derived from explicit Obsidian links in a Vault projection. */
   obsidianLinkSummary?: { outgoing: number; backlinks: number; unresolved: number };
 }
@@ -113,6 +121,37 @@ export function createStorage(graphName: string) {
 
 
 export function createStorageAdapter(): FileAdapter {
+  async function transferFile(source: string, target: string) {
+    const sourceKey = STORAGE_PREFIX + source;
+    const targetKey = STORAGE_PREFIX + target;
+    try {
+      return await withGraphWriteLocks([source, target], async () => {
+        const raw = localStorage.getItem(sourceKey);
+        if (raw === null) return err('Source not found');
+        if (source === target) return ok(true);
+        if (localStorage.getItem(targetKey) !== null) return err('Destination already exists');
+        localStorage.setItem(targetKey, raw);
+        try {
+          localStorage.removeItem(sourceKey);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : '无法移除源文件';
+          try {
+            if (localStorage.getItem(sourceKey) !== raw || localStorage.getItem(targetKey) !== raw) {
+              throw new Error('文件已变化，保留目标文件');
+            }
+            localStorage.removeItem(targetKey);
+          } catch (cleanupError) {
+            return err(`${detail}（无法撤销目标文件：${cleanupError instanceof Error ? cleanupError.message : '存储错误'}）`);
+          }
+          return err(detail);
+        }
+        return ok(true);
+      });
+    } catch (error) {
+      return err(error instanceof Error ? error.message : '无法移动文件');
+    }
+  }
+
   return {
     async listFiles() {
       try {
@@ -131,7 +170,7 @@ export function createStorageAdapter(): FileAdapter {
     async readFile(fileName) {
       try {
         const raw = localStorage.getItem(STORAGE_PREFIX + fileName);
-        return ok(raw || null);
+        return ok(raw);
       } catch (e: any) { return err(e.message); }
     },
     async writeFile(fileName, data) {
@@ -147,13 +186,7 @@ export function createStorageAdapter(): FileAdapter {
       } catch (e: any) { return err(e.message); }
     },
     async renameFile(oldPath, newName) {
-      try {
-        const raw = localStorage.getItem(STORAGE_PREFIX + oldPath);
-        if (!raw) return err('Source not found');
-        localStorage.setItem(STORAGE_PREFIX + replacePathName(oldPath, newName), raw);
-        localStorage.removeItem(STORAGE_PREFIX + oldPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      return transferFile(oldPath, replacePathName(oldPath, newName));
     },
     async copyFile(path) {
       try {
@@ -165,21 +198,13 @@ export function createStorageAdapter(): FileAdapter {
         do {
           newPath = baseName.replace(/\.json$/, '') + ' ' + n + '.json';
           n++;
-        } while (localStorage.getItem(STORAGE_PREFIX + newPath));
+        } while (localStorage.getItem(STORAGE_PREFIX + newPath) !== null);
         localStorage.setItem(STORAGE_PREFIX + newPath, raw);
         return ok(true);
       } catch (e: any) { return err(e.message); }
     },
     async moveFile(srcPath, dstDir) {
-      try {
-        const name = srcPath.split('/').pop()!;
-        const dstName = joinPath(dstDir, name);
-        const raw = localStorage.getItem(STORAGE_PREFIX + srcPath);
-        if (!raw) return err('Source not found');
-        localStorage.setItem(STORAGE_PREFIX + dstName, raw);
-        localStorage.removeItem(STORAGE_PREFIX + srcPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      return transferFile(srcPath, joinPath(dstDir, srcPath.split('/').pop()!));
     },
     async createDirectory(_dirPath) { return ok(true); },
     async suggestCopyName(baseName) {
@@ -188,7 +213,7 @@ export function createStorageAdapter(): FileAdapter {
       do {
         newPath = baseName.replace(/\.json$/, '') + ' ' + n + '.json';
         n++;
-      } while (localStorage.getItem(STORAGE_PREFIX + newPath));
+      } while (localStorage.getItem(STORAGE_PREFIX + newPath) !== null);
       return ok(newPath);
     },
   };

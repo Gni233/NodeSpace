@@ -106,17 +106,139 @@ test('automatic and card layouts use static graph runtimes while Pixi renders on
   assert.match(main, /const renderPixiFrames/);
   assert.match(main, /pixi\?\.app\.render\(\)/);
   assert.doesNotMatch(main, /pixi\?\.app\?\.ticker\?\.update\(\)/);
-  const gridOnlySection = main.slice(main.indexOf('const drawGridOnly'), main.indexOf('let _skipDraw'));
-  assert.match(gridOnlySection, /updateSemanticBodiesForViewport\(nodeSprites\.values\(\), t\.k\)/);
-  assert.match(gridOnlySection, /updateSemanticBodiesForViewport\(extraSprites\[i\]\?\.values\(\) \|\| \[\], t\.k\)/);
-  assert.doesNotMatch(gridOnlySection, /pane0Draw\(\)|drawExtraPanes\(\)/);
+  const viewportSection = main.slice(main.indexOf('const drawViewport'), main.indexOf('let _skipDraw'));
+  assert.match(viewportSection, /for \(const owner of moved\)/);
+  assert.match(viewportSection, /lastSemanticViewportZoom\.get\(layers\) !== zoom[\s\S]*updateSemanticBodiesForViewport\(sprites\?\.values\(\) \?\? \[\], zoom\)/);
+  assert.match(viewportSection, /layers\.app\.render\(\)/);
+  assert.doesNotMatch(viewportSection, /pane0Draw\(\)|drawExtraPanes\(\)|renderPixiFrames\(\)/);
+});
+
+test('zoom settles once and a camera animation redraws its final frame', async () => {
+  const main = await readFile(path.join(root, 'src', 'main.ts'), 'utf8');
+  const listener = main.match(/^  function bindViewportDrawing[\s\S]*?^  }/m)?.[0];
+  assert.ok(listener);
+  const { outputText } = ts.transpileModule(listener + '\nreturn bindViewportDrawing;', {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  });
+  const events = new Map();
+  const timers = new Map();
+  let timerId = 0;
+  let redraws = 0;
+  let lensUpdates = 0;
+  let cameraDraws = 0;
+  let viewpointSaves = 0;
+  let reuseScene = false;
+  const pane = { index: 0 };
+  const layers = {
+    viewport: { scale: { x: .4 }, on: (event, handler) => events.set(event, handler) },
+    app: { canvas: { isConnected: true, clientWidth: 800 } },
+  };
+  const loadTokens = new WeakMap([[pane, Symbol()]]);
+  const graph = {}, runtime = { graph };
+  const { captureViewLease } = await importTypeScriptModule(path.join(root, 'src', 'pane-lease.ts'));
+  const environment = {
+    readyToDraw: true, PANE_LEFT: 0, extraPanes: [],
+    adapter: {}, paneRuntime: () => runtime, paneRuntimeGraph: () => graph,
+    scopedPaneGraph: () => graph, focusedPaneState: () => pane,
+    captureViewLease, panePixi: () => layers, paneGraphLoads: loadTokens,
+    scheduleSpaceViewportSave() { viewpointSaves++; },
+    drawViewport: () => { cameraDraws++; },
+    canReuseOverviewScene: () => reuseScene,
+    setTimeout(handler) { timers.set(++timerId, handler); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    draw: () => { redraws++; },
+    refreshSemanticLensForPane: () => { lensUpdates++; },
+  };
+  const ast = ts.createSourceFile('main.ts', main, ts.ScriptTarget.ES2022, true);
+  for (const name of ['readPaneGraphIdentity', 'readPaneViewIdentity']) {
+    let initializer;
+    const visit = node => {
+      if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name) initializer = node.initializer;
+      if (!initializer) ts.forEachChild(node, visit);
+    };
+    visit(ast);
+    assert.ok(initializer, name);
+    const compiled = ts.transpileModule(`const reader = ${initializer.getText(ast)};`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    environment[name] = new Function('context', `with (context) { ${compiled} return reader; }`)(environment);
+  }
+  const bind = new Function(...Object.keys(environment), outputText)(...Object.values(environment));
+  bind(pane, layers);
+  events.get('zoomed-end')();
+  assert.equal(timers.size, 1);
+  layers.viewport.scale.x = .1;
+  events.get('moved')();
+  assert.equal(timers.size, 0);
+  events.get('zoomed-end')();
+  events.get('zoomed')?.();
+  events.get('moved')(); // The attempted zoom was clamped back to .1.
+  assert.equal(timers.size, 1);
+  const finish = () => {
+    const pending = [...timers.values()];
+    timers.clear();
+    pending.forEach(callback => callback());
+  };
+  finish();
+  assert.equal(redraws, 1);
+  assert.equal(lensUpdates, 1);
+  events.get('zoomed-end')();
+  loadTokens.set(pane, Symbol());
+  finish();
+  assert.equal(redraws, 1);
+
+  reuseScene = true;
+  events.get('zoomed-end')();
+  const cameraDrawsBeforeSettle = cameraDraws;
+  finish();
+  assert.equal(redraws, 1);
+  assert.equal(cameraDraws, cameraDrawsBeforeSettle + 1);
+
+  const cameraDrawsBeforeAnimation = cameraDraws, savesBeforeAnimation = viewpointSaves;
+  // A slow tick can finish an animation directly, without a moved event.
+  events.get('animate-end')();
+  assert.equal(cameraDraws, cameraDrawsBeforeAnimation + 1);
+  assert.equal(viewpointSaves, savesBeforeAnimation + 1);
+  assert.equal(redraws, 1);
+});
+
+test('overview geometry is reused only when the drawn and current zooms keep the same edge disclosure', async () => {
+  const main = await readFile(path.join(root, 'src', 'main.ts'), 'utf8');
+  const predicate = main.match(/^  function canReuseOverviewScene[\s\S]*?^  }/m)?.[0];
+  assert.ok(predicate);
+  const { outputText } = ts.transpileModule(predicate + '\nreturn canReuseOverviewScene;', {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  });
+  const { semanticZoomProfile } = await importTypeScriptModule(path.join(root, 'src', 'semantic-zoom.ts'));
+  const graph = { settings: { semanticCardDensity: 'nodes' } };
+  const layers = { viewport: { scale: { x: 0.31 } } };
+  const pane = { activeMode: 'auto', structureBoundaryShapes: new Map(), selEdge: null };
+  const nodes = [{ _semanticCard: { form: 'node' } }];
+  const environment = {
+    scopedPaneGraph: () => graph, scopedPaneSimulationManager: () => ({ getSim: () => ({ nodes: () => nodes }) }),
+    DEFAULT_SEMANTIC_CARD_DENSITY: 'nodes', semanticZoomProfile, lastSceneZoom: new WeakMap([[layers, .1]]),
+    hasMedia: () => false, sharedState: {}, minimapVisible: false, selectedFoldedRelation: null, manualNotePreview: null,
+  };
+  const canReuse = new Function(...Object.keys(environment), outputText)(...Object.values(environment));
+  assert.equal(canReuse(pane, layers), true);
+  layers.viewport.scale.x = .6;
+  assert.equal(canReuse(pane, layers), false);
+  layers.viewport.scale.x = .31;
+  assert.equal(canReuse({ ...pane, selectedTooltip: true }, layers), false);
+  assert.equal(canReuse({ ...pane, selEdge: 0 }, layers), false);
+  assert.equal(canReuse({ ...pane, structureBoundaryShapes: new Map([['structure', {}]]) }, layers), false);
+  graph.settings.semanticCardDensity = 'mixed';
+  assert.equal(canReuse(pane, layers), false);
+  graph.settings.semanticCardDensity = 'nodes';
+  nodes.push({});
+  assert.equal(canReuse(pane, layers), false);
 });
 
 test('external graph refresh rebuilds auto static nodes instead of appending duplicates', async () => {
   const main = await readFile(path.join(root, 'src', 'main.ts'), 'utf8');
   const handlerStart = main.indexOf('async function handleExternalGraphChange');
   const guardStart = main.indexOf("if (activeMode === 'auto')", handlerStart);
-  const incrementalStart = main.indexOf('// 8) 增量更新', guardStart);
+  const incrementalStart = main.indexOf('prepareForceReloadEntrance(sim, addedNodes', guardStart);
   assert.ok(handlerStart > 0 && guardStart > handlerStart && incrementalStart > guardStart);
   const guard = main.slice(guardStart, incrementalStart);
   assert.match(guard, /simManager\.setStaticMode\(true\)/);

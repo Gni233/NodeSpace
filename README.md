@@ -14,19 +14,29 @@ NodeSpace 是一款本地优先的节点图笔记应用：记下一条想法，�
 
 - **记录优先**：标签、分类和布局都不是开始记录的前置条件。
 - **内容与视图分离**：卡片、节点、树形和星型只是同一份内容的不同表现形式。
-- **本地优先**：自动整理只使用连线、层级和确定性的文字匹配，不需要模型服务，也不发送笔记内容。
-- **桌面与移动一致**：Windows / macOS / Linux 和 Android 共用同一套图文件与操作。
+- **节点与连线优先**：显式节点和关系是知识网络的基础，语义排布不改写关系。
+- **本地优先**：自动整理只使用连线、层级和确定性的文字匹配，无需模型服务，也不发送笔记内容。
+- **桌面与移动一致**：Electron 桌面端和 Capacitor Android 端共用同一套图文件与核心操作。
 - **可恢复**：撤销和重做会恢复当时的排布；一次连续编辑合并为一步。
 
 ## 快速开始
 
-### 桌面端
+### 下载与安装
 
-下载对应平台的安装包，或直接运行仓库根目录的 `NodeSpace.exe`。首次打开会进入主界面：横向浏览已有空间，点一张封面进入，或从「+ 记录」开始。
+从 [GitHub Releases](https://github.com/Gni233/NodeSpace/releases) 下载已发布版本。`v0.2.0` 的发行状态如下：
 
-### Android
+| 平台 | 下载 / 发行状态 |
+| --- | --- |
+| Windows x64 | [NodeSpace.exe](https://github.com/Gni233/NodeSpace/releases/download/v0.2.0/NodeSpace.exe)（NSIS 安装包） |
+| Android | [NodeSpace.apk](https://github.com/Gni233/NodeSpace/releases/download/v0.2.0/NodeSpace.apk)（Debug APK，需手动安装） |
+| macOS | Electron DMG 源码构建目标，尚未发布安装包 |
+| Linux | Electron AppImage 源码构建目标，尚未发布安装包 |
 
-安装 `NodeSpace.apk`，打开后从主界面新建空间。附件可以按需从系统文件选择器导入，图文件与桌面端一致。
+桌面端首次打开会进入主界面：横向浏览已有空间，点一张封面进入，或从「+ 记录」开始。Android 打开后也可从主界面新建空间，并通过系统文件选择器导入附件。
+
+上述安装包不存放在源码仓库根目录。macOS 和 Linux 尚无本版本发布包，不代表已经完成实际安装验证。
+
+本版更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 从源码运行
 
@@ -172,7 +182,7 @@ APK 输出到 `android/app/build/outputs/apk/debug/app-debug.apk`。
 可以。图文件就是 JSON；MCP Server 本质上也是读写这些文件。
 
 **支持哪些平台？**
-Windows、macOS、Linux（Electron）和 Android（Capacitor）。
+目前已发布 Windows x64 和 Android 安装包。macOS、Linux 已配置 Electron 源码构建目标，但 v0.2.0 尚未提供安装包，完整安装体验未验证。
 
 ## 说明
 

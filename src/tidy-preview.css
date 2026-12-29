@@ -1,0 +1,48 @@
+.ns-tidy-preview {
+  position: absolute;
+  z-index: 93;
+  left: var(--ns-tidy-left, 50%);
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: min(414px, var(--ns-tidy-width, calc(100% - 24px)));
+  box-sizing: border-box;
+  padding: 10px;
+  color: var(--fg-text);
+  background: var(--ns-frosted-panel);
+  backdrop-filter: var(--ns-frosted-filter);
+  -webkit-backdrop-filter: var(--ns-frosted-filter);
+  border: 1px solid var(--ns-stroke-strong);
+  border-radius: 14px;
+  box-shadow: var(--ns-frosted-rim), var(--ns-shadow-float);
+}
+.ns-tidy-preview[hidden], .ns-tidy-preview [hidden] { display: none; }
+.ns-tidy-preview header { display: flex; align-items: baseline; gap: 10px; padding: 1px 4px 9px; }
+.ns-tidy-preview h2 { flex: 0 0 auto; margin: 0; font-size: 14px; font-weight: 650; }
+.ns-tidy-preview [role='status'] { margin: 0; color: var(--fg-text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.ns-tidy-mode, .ns-tidy-view, .ns-tidy-actions, .ns-tidy-footer { display: flex; align-items: center; gap: 4px; }
+.ns-tidy-footer { margin-top: 7px; justify-content: space-between; flex-wrap: wrap; row-gap: 6px; }
+.ns-tidy-actions { margin-inline-start: auto; }
+.ns-tidy-mode, .ns-tidy-view { padding: 2px; border: 1px solid var(--ns-stroke); border-radius: 9px; width: fit-content; }
+.ns-tidy-preview button {
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-text-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ns-tidy-preview button[aria-pressed='true'], .ns-tidy-preview button:hover:enabled { background: var(--ns-accent-soft); color: var(--fg-text); }
+.ns-tidy-preview [data-tidy-action='apply']:enabled { background: var(--fg-accent); color: var(--fg-accent-text); }
+.ns-tidy-preview [data-tidy-action='apply']:hover:enabled { background: var(--fg-accent-hover); color: var(--fg-accent-text); }
+.ns-tidy-preview button:disabled { opacity: .45; cursor: default; }
+.ns-tidy-preview:focus { outline: none; }
+.ns-tidy-preview button:focus-visible { outline: 1px solid var(--fg-accent); outline-offset: 1px; }
+.ns-tidy-shield { position: absolute; inset: 0; z-index: 13; touch-action: none; }
+html.has-mobile-toolbar .ns-tidy-preview {
+  bottom: calc(68px + env(safe-area-inset-bottom, 0px) + var(--ns-visual-bottom, 0px));
+}
+html.has-mobile-toolbar .ns-tidy-preview button { min-height: 42px; }

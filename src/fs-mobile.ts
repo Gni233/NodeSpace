@@ -4,7 +4,7 @@
  */
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { FilePicker } from '@capawesome/capacitor-file-picker';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 
 const WORK_DIR = 'graphs';
 
@@ -278,7 +278,22 @@ export function isCapacitor(): boolean {
 }
 
 // ---- FileAdapter 工厂 ----
-import { FileAdapter, isRelativeFilePath, joinPath, ok, err, replacePathName } from './file-adapter';
+import { FileAdapter, isRelativeFilePath, joinPath, ok, err, replacePathName, withGraphWriteLocks } from './file-adapter';
+
+const GraphStorage = registerPlugin<{ move(paths: { from: string; to: string }): Promise<void> }>('GraphStorage');
+
+async function moveGraphFile(from: string, to: string) {
+  if (!isRelativeFilePath(from) || !isRelativeFilePath(to)) return err('Invalid file path');
+  if (!Capacitor.isPluginAvailable('GraphStorage')) return err('当前设备无法安全移动文件');
+  try {
+    return await withGraphWriteLocks([from, to], async () => {
+      await GraphStorage.move({ from, to });
+      return ok(true);
+    });
+  } catch (error) {
+    return err(error instanceof Error ? error.message : '无法移动文件');
+  }
+}
 
 export function createCapacitorAdapter(): FileAdapter {
   const dedup = async (baseName: string): Promise<string> => {
@@ -323,14 +338,8 @@ export function createCapacitorAdapter(): FileAdapter {
       catch { return ok(true); }
     },
     async renameFile(oldPath, newName) {
-      try {
-        const content = await readFileMobile(oldPath);
-        if (!content) return err('Source not found');
-        const wrote = await writeFileMobile(replacePathName(oldPath, newName), content);
-        if (!wrote) return err('Write failed');
-        await deleteFileMobile(oldPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      if (!isRelativeFilePath(newName) || newName.includes('/')) return err('Invalid file path');
+      return moveGraphFile(oldPath, replacePathName(oldPath, newName));
     },
     async copyFile(path) {
       try {
@@ -341,16 +350,8 @@ export function createCapacitorAdapter(): FileAdapter {
       } catch (e: any) { return err(e.message); }
     },
     async moveFile(srcPath, dstDir) {
-      try {
-        const name = srcPath.split('/').pop()!;
-        const dstName = joinPath(dstDir, name);
-        const content = await readFileMobile(srcPath);
-        if (!content) return err('Source not found');
-        const wrote = await writeFileMobile(dstName, content);
-        if (!wrote) return err('Move write failed');
-        await deleteFileMobile(srcPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      const name = srcPath.split('/').pop()!;
+      return moveGraphFile(srcPath, joinPath(dstDir, name));
     },
     async createDirectory(_dirPath) { return ok(true); },
     async suggestCopyName(baseName) {

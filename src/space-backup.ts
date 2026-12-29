@@ -1,6 +1,8 @@
 import type { GraphData } from './data/storage';
+import { edgeEvidenceEntries } from './edge-evidence';
 import { serializeGraphSnapshot } from './graph-snapshot';
 import { isStoredAttachment, MissingBrowserAttachmentError, readBrowserAttachment, saveBrowserAttachment } from './media-assets';
+import { readReadingRoute, type ReadingRoute } from './reading-routes';
 
 const FORMAT = 'nodespace-space-backup';
 const VERSION = 1;
@@ -25,6 +27,7 @@ export interface SpaceBackupSummary {
   externalMedia: number;
   vaultReferences: number;
   spaceReferences: number;
+  readingRoutes?: number;
 }
 
 export interface SpaceBackupInfo {
@@ -39,6 +42,7 @@ interface SpaceBackupPackage {
   graphId?: string;
   graph: GraphData;
   attachments: Attachment[];
+  readingRoutes?: ReadingRoute[];
 }
 
 const isRecord = (value: unknown): value is JsonRecord =>
@@ -143,6 +147,16 @@ function validGraphId(value: unknown): value is string {
     && value.split('/').every(part => part !== '' && part !== '.' && part !== '..');
 }
 
+/** Read the saved text without reviving the archived source pointer. */
+export function readArchivedVaultExcerpt(node: unknown): string | null {
+  if (!isRecord(node) || !isRecord(node.backupReferences)) return null;
+  const source = node.backupReferences.vault;
+  if (!isRecord(source)) return null;
+  const [reference] = edgeEvidenceEntries({ evidence: [source.resourceRef] });
+  return reference && validGraphId(reference.path) && reference.excerptVault.trim() && reference.excerpt.text.trim()
+    ? reference.excerpt.text : null;
+}
+
 function isBinaryMedia(type: unknown): type is BinaryMediaType {
   return binaryMediaTypes.some(candidate => candidate === type);
 }
@@ -168,6 +182,33 @@ function base64Size(data: string): number {
     throw new Error('附件编码无效');
   }
   return size;
+}
+
+function isEmbeddedRasterImage(url: string): boolean {
+  const match = /^data:image\/(png|jpeg|gif|webp);base64,/i.exec(url);
+  if (!match) return false;
+  const data = url.slice(match[0].length);
+  try {
+    const size = base64Size(data);
+    const tail = data.slice(-4);
+    if (btoa(atob(tail)) !== tail) return false;
+    const header = atob(data.slice(0, 32));
+    switch (match[1].toLowerCase()) {
+      case 'png':
+        return size >= 33 && header.startsWith('\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR');
+      case 'jpeg':
+        return size >= 8 && header.startsWith('\xff\xd8\xff');
+      case 'gif':
+        return size >= 14 && (header.startsWith('GIF87a') || header.startsWith('GIF89a'));
+      case 'webp':
+        return size >= 20 && header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP'
+          && ['VP8 ', 'VP8L', 'VP8X'].includes(header.slice(12, 16));
+      default:
+        return false;
+    }
+  } catch {
+    return false;
+  }
 }
 
 function expectedMime(mime: string, types: Set<BinaryMediaType>): string {
@@ -202,6 +243,20 @@ function validateAttachments(attachments: unknown, uses: Map<string, Set<BinaryM
   }
 }
 
+function validateRoutes(value: unknown): ReadingRoute[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error('备份中的阅读路线无效');
+  const routes: ReadingRoute[] = [];
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const route = readReadingRoute(entry);
+    if (!route || ids.has(route.id)) throw new Error('备份中的阅读路线无效');
+    routes.push(route);
+    ids.add(route.id);
+  }
+  return routes.length ? routes : undefined;
+}
+
 function parsePackage(text: string): SpaceBackupPackage {
   if (text.length > SPACE_BACKUP_MAX_FILE_BYTES || utf8Size(text) > SPACE_BACKUP_MAX_FILE_BYTES) {
     throw new Error('备份文件超过 73 MiB');
@@ -214,7 +269,10 @@ function parsePackage(text: string): SpaceBackupPackage {
   if (!validName(data.name) || (data.graphId !== undefined && !validGraphId(data.graphId))) throw new Error('备份中的空间标识无效');
   validateGraph(data.graph);
   validateAttachments(data.attachments, attachmentUses(data.graph));
-  return { format: FORMAT, version: VERSION, name: data.name, graphId: data.graphId, graph: data.graph, attachments: data.attachments };
+  return {
+    format: FORMAT, version: VERSION, name: data.name, graphId: data.graphId,
+    graph: data.graph, attachments: data.attachments, readingRoutes: validateRoutes(data.readingRoutes),
+  };
 }
 
 function isSelfReference(reference: unknown, graphId?: string): reference is JsonRecord {
@@ -226,18 +284,23 @@ function isSelfReference(reference: unknown, graphId?: string): reference is Jso
     ));
 }
 
-function summarize({ attachments, graph, graphId }: SpaceBackupPackage, keepSelfReferences: boolean): SpaceBackupSummary {
-  const summary = { bundledAttachments: 0, missingAttachments: 0, externalMedia: 0, vaultReferences: 0, spaceReferences: 0 };
+function summarize({ attachments, graph, graphId, readingRoutes }: SpaceBackupPackage, keepSelfReferences: boolean): SpaceBackupSummary {
+  const summary: SpaceBackupSummary = { bundledAttachments: 0, missingAttachments: 0, externalMedia: 0, vaultReferences: 0, spaceReferences: 0 };
+  if (readingRoutes?.length) summary.readingRoutes = readingRoutes.length;
   const missing = new Set(attachments.filter(item => item.data === null).map(item => item.reference));
+  const embeddedImages = new Set<string>();
   for (const node of graph.nodes) {
     const references = node.backupReferences;
     if (references?.missingAttachment) missing.add(references.missingAttachment.reference);
-    if (references?.media || (isBinaryMedia(node.mediaType) && node.mediaUrl && !isStoredAttachment(node.mediaUrl))) summary.externalMedia++;
+    const embedded = node.mediaType === 'image' && node.mediaUrl && isEmbeddedRasterImage(node.mediaUrl);
+    if (embedded) embeddedImages.add(node.mediaUrl);
+    if (references?.media || (isBinaryMedia(node.mediaType) && node.mediaUrl && !isStoredAttachment(node.mediaUrl) && !embedded)) summary.externalMedia++;
     if (references?.vault || node.resourceRef || node.sourceRef) summary.vaultReferences++;
     if (references?.space || (node.spaceRef && !(keepSelfReferences && isSelfReference(node.spaceRef, graphId)))) summary.spaceReferences++;
   }
+  for (const edge of graph.edges) summary.vaultReferences += edgeEvidenceEntries(edge).length;
   summary.missingAttachments = missing.size;
-  summary.bundledAttachments = attachments.filter(item => item.data !== null).length;
+  summary.bundledAttachments = attachments.filter(item => item.data !== null).length + embeddedImages.size;
   return summary;
 }
 
@@ -262,11 +325,12 @@ function decodeAttachment(data: string, mime: string): Blob {
 }
 
 export async function createSpaceBackup(
-  input: { name: string; graph: GraphData; graphId?: string },
+  input: { name: string; graph: GraphData; graphId?: string; readingRoutes?: readonly ReadingRoute[] },
   { readAttachment = readBrowserAttachment }: { readAttachment?: (reference: string) => Promise<Blob | null> } = {},
 ): Promise<{ text: string; summary: SpaceBackupSummary }> {
   const { name, graphId } = input;
   if (!validName(name) || (graphId !== undefined && !validGraphId(graphId))) throw new Error('空间标识无效');
+  const readingRoutes = validateRoutes(input.readingRoutes);
   const snapshot = serializeGraphSnapshot(input.graph);
   const graph: unknown = JSON.parse(snapshot);
   validateGraph(graph, snapshot);
@@ -291,7 +355,18 @@ export async function createSpaceBackup(
     }
     attachments.push({ reference, mime, data: await encodeAttachment(blob) });
   }
-  const data = { format: FORMAT, version: VERSION, name, graphId, graph, attachments } as const;
+  // Link historical references only to bytes already bundled for the same media type.
+  const bundled = new Set(attachments.filter(item => item.data !== null).map(item => item.reference));
+  for (const node of graph.nodes) {
+    const missing = node.backupReferences?.missingAttachment;
+    if (!missing || !bundled.has(missing.reference) || !uses.get(missing.reference)?.has(missing.type)) continue;
+    if ((node.mediaType || node.mediaUrl) && (node.mediaType !== missing.type || node.mediaUrl !== missing.reference)) continue;
+    node.mediaType = missing.type;
+    node.mediaUrl = missing.reference;
+    delete node.backupReferences.missingAttachment;
+    if (Object.keys(node.backupReferences).length === 0) delete node.backupReferences;
+  }
+  const data = { format: FORMAT, version: VERSION, name, graphId, graph, attachments, readingRoutes } as const;
   const text = JSON.stringify(data);
   if (utf8Size(text) > SPACE_BACKUP_MAX_FILE_BYTES) throw new Error('备份文件超过 73 MiB');
   return { text, summary: summarize(data, true) };
@@ -317,7 +392,7 @@ function applyRestoredReferences(graph: GraphData, remapped: Map<string, string>
     if (isBinaryMedia(node.mediaType) && node.mediaUrl) {
       const source = { reference: node.mediaUrl, type: node.mediaType };
       if (remapped.has(node.mediaUrl)) node.mediaUrl = remapped.get(node.mediaUrl);
-      else {
+      else if (node.mediaType !== 'image' || !isEmbeddedRasterImage(node.mediaUrl)) {
         if (isStoredAttachment(node.mediaUrl)) references.missingAttachment = source;
         else references.media = source;
         delete node.mediaType;
@@ -351,7 +426,7 @@ export async function restoreSpaceBackup(text: string, {
   saveGraph: (graph: GraphData) => Promise<void>;
   restoredGraphId?: string;
   saveAttachment?: (blob: Blob) => Promise<PreparedAttachment>;
-}): Promise<SpaceBackupInfo> {
+}): Promise<SpaceBackupInfo & { readingRoutes?: ReadingRoute[] }> {
   const data = parsePackage(text);
   if (restoredGraphId !== undefined && !validGraphId(restoredGraphId)) throw new Error('目标空间标识无效');
   const summary = summarize(data, Boolean(restoredGraphId));
@@ -374,5 +449,5 @@ export async function restoreSpaceBackup(text: string, {
     if (cleanup.some(result => result.status === 'rejected')) throw new Error('恢复失败，且部分新附件无法清理');
     throw error;
   }
-  return { name: data.name, summary };
+  return { name: data.name, summary, ...(data.readingRoutes ? { readingRoutes: data.readingRoutes } : {}) };
 }

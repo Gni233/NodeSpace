@@ -14,9 +14,40 @@ const moduleUrl = source => 'data:text/javascript;base64,' + Buffer.from(ts.tran
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
 }).outputText).toString('base64');
 const adapterUrl = moduleUrl(await source('file-adapter'));
-const { ok, err } = await import(adapterUrl);
-const { createElectronAdapter } = await import(moduleUrl((await source('fs-electron')).replace("'./file-adapter'", JSON.stringify(adapterUrl))));
+const { ok, err, writeFileAgainstVersion } = await import(adapterUrl);
+const {
+  createElectronAdapter, createUnavailableDesktopGraphAdapter, desktopWorkspacePathMatches,
+  desktopWorkspaceStorageScope, isCurrentDesktopWatchScope,
+} = await import(moduleUrl((await source('fs-electron')).replace("'./file-adapter'", JSON.stringify(adapterUrl))));
 const electronMain = await readFile(new URL('../electron/main.cjs', import.meta.url), 'utf8');
+
+test('a registered desktop workspace keeps the same scope without its physical graph directory', () => {
+  const root = 'D:\\Notes\\中文库\\';
+  assert.equal(desktopWorkspaceStorageScope(root), 'electron:d:/notes/中文库');
+  assert.equal(desktopWorkspaceStorageScope(root, './作品\\NodeSpace//'), 'electron:d:/notes/中文库/作品/nodespace');
+  assert.equal(desktopWorkspaceStorageScope(root, '作品/NodeSpace'), desktopWorkspaceStorageScope('D:\\Notes\\中文库\\作品\\NodeSpace'));
+  assert.equal(desktopWorkspaceStorageScope('\\\\SERVER\\Share\\Vault', 'Graphs'), 'electron://server/share/vault/graphs');
+  assert.equal(desktopWorkspaceStorageScope('/mnt/Notes', 'Graphs'), 'electron:/mnt/Notes/Graphs');
+  assert.equal(desktopWorkspaceStorageScope(root, '../Decoy'), desktopWorkspaceStorageScope(root));
+  assert.equal(desktopWorkspaceStorageScope(root, 'D:/Decoy'), desktopWorkspaceStorageScope(root));
+  assert.equal(desktopWorkspacePathMatches('d:/notes/中文库', root), true);
+  assert.equal(desktopWorkspacePathMatches('/mnt/Notes', '/mnt/notes'), false);
+  assert.equal(desktopWorkspacePathMatches(null, null), false);
+});
+
+test('an unavailable desktop workspace exposes no files and rejects writes on every adapter entry point', async () => {
+  const message = '图文件夹暂不可用';
+  const adapter = createUnavailableDesktopGraphAdapter(message);
+  const graph = '同名图.json';
+  assert.deepEqual(await adapter.listFiles(), ok([]));
+  const results = await Promise.all([
+    adapter.readFile(graph), adapter.statFile(graph), adapter.writeFile(graph, 'draft'),
+    adapter.writeFileIfUnchanged(graph, 'draft', 'original'), adapter.createFile(graph, 'new'),
+    adapter.deleteFile(graph), adapter.renameFile(graph, '新名称.json'), adapter.copyFile(graph),
+    adapter.moveFile(graph, '归档'), adapter.createDirectory('归档'), adapter.suggestCopyName(graph),
+  ]);
+  assert.deepEqual(results, results.map(() => err(message)));
+});
 
 async function desktop(t, faults) {
   const directory = await mkdtemp(path.join(tmpdir(), 'nodespace-mutations-'));
@@ -31,7 +62,7 @@ async function desktop(t, faults) {
     await rm(resolved, { recursive: true, force: true });
   });
   const electron = {
-    app: { getPath: () => directory, whenReady: () => ({ then() {} }), on() {} },
+    app: { getPath: () => directory, requestSingleInstanceLock: () => true, whenReady: () => ({ then() {} }), on() {} },
     ipcMain: { handle: (name, callback) => handlers.set(name, callback), on() {} },
   };
   const nativeFs = { ...fsSync, ...faults };
@@ -43,9 +74,11 @@ async function desktop(t, faults) {
     setTimeout() {},
   }, { filename: 'electron/main.cjs' });
   const api = {
+    readFile: target => handlers.get('fs-read-file')(null, target),
     delete: (target, options) => handlers.get('fs-delete')(null, target, options),
     rename: (oldPath, newPath) => handlers.get('fs-rename')(null, oldPath, newPath),
     writeFile: (target, content, expectedContent) => handlers.get('fs-write-file')(null, target, content, expectedContent),
+    createGraphFile: (root, fileName, content) => handlers.get('fs-create-graph')(null, root, fileName, content),
     stat: target => handlers.get('fs-stat')(null, target),
   };
   globalThis.window = { electronAPI: api };
@@ -56,7 +89,7 @@ async function desktop(t, faults) {
 test('native source writes compare the original after staging the replacement', async t => {
   let sourcePath;
   let outsideChange = false;
-  const { root, api } = await desktop(t, {
+  const { root, api, adapter } = await desktop(t, {
     writeFileSync(target, data, encoding) {
       fsSync.writeFileSync(target, data, encoding);
       if (outsideChange && typeof target === 'number') fsSync.writeFileSync(sourcePath, '# 外部修改\r\n');
@@ -73,13 +106,70 @@ test('native source writes compare the original after staging the replacement', 
   assert.equal(conflict.content, '# 外部修改\r\n');
   assert.equal(await readFile(sourcePath, 'utf8'), '# 外部修改\r\n');
   assert.deepEqual(await readdir(root), ['原文.md']);
+  assert.deepEqual(await adapter.writeFileIfUnchanged('原文.md', '# 恢复草稿\r\n', '# 已保存\r\n'),
+    ok({ conflict: '# 外部修改\r\n' }));
+  assert.equal(await readFile(sourcePath, 'utf8'), '# 外部修改\r\n');
 
   outsideChange = false;
+  assert.deepEqual(await adapter.writeFileIfUnchanged('原文.md', '# 确认恢复\r\n', '# 外部修改\r\n'), ok(true));
+  assert.equal(await readFile(sourcePath, 'utf8'), '# 确认恢复\r\n');
   const missing = path.join(root, '不存在.md');
   assert.match((await api.writeFile(missing, '# 草稿', '# 原文')).error, /ENOENT/);
   assert.deepEqual(await readdir(root), ['原文.md']);
   assert.equal((await api.writeFile(path.join(root, 'graph.json'), '{}')).ok, true);
   assert.equal(await readFile(path.join(root, 'graph.json'), 'utf8'), '{}');
+});
+
+test('desktop events match the mounted workspace and graph folder while allowing the legacy unscoped callback', () => {
+  const scope = { workspaceRoot: 'D:\\Vault', graphRoot: 'D:\\Vault\\图' };
+  assert.equal(isCurrentDesktopWatchScope(scope, 'd:/vault/', 'D:/Vault/图'), true);
+  assert.equal(isCurrentDesktopWatchScope(scope, 'D:/Vault-two'), false);
+  assert.equal(isCurrentDesktopWatchScope(scope, 'D:/Vault', 'D:/Vault/其它图'), false);
+  assert.equal(isCurrentDesktopWatchScope(scope, 'D:/Vault'), true);
+  assert.equal(isCurrentDesktopWatchScope(scope, null), false);
+  assert.equal(isCurrentDesktopWatchScope({ workspaceRoot: '/Vault', graphRoot: '/Vault' }, '/vault'), false);
+  assert.equal(isCurrentDesktopWatchScope(undefined, null), true);
+});
+
+test('desktop recovery distinguishes a vanished comparison file from a denied write', async t => {
+  let file, removeWhileStaging = true, denyComparison = false;
+  const { root, adapter } = await desktop(t, {
+    writeFileSync(target, content, encoding) {
+      fsSync.writeFileSync(target, content, encoding);
+      if (removeWhileStaging && typeof target === 'number') {
+        removeWhileStaging = false;
+        fsSync.unlinkSync(file);
+      }
+    },
+    readFileSync(target, ...args) {
+      if (denyComparison && typeof target === 'string' && path.resolve(target) === file) {
+        throw Object.assign(new Error('Graph is locked'), { code: 'EACCES' });
+      }
+      return fsSync.readFileSync(target, ...args);
+    },
+  });
+  file = path.join(root, 'graph.json');
+  const original = '{"nodes":[{"id":"original"}]}';
+  const draft = '{"nodes":[{"id":"draft"}]}';
+  const replacement = '{"nodes":[{"id":"external"}]}';
+  await writeFile(file, original);
+  const save = expected => writeFileAgainstVersion(adapter, 'graph.json', draft, expected, () => true);
+  assert.deepEqual(await save(original), ok({ conflict: null }));
+  assert.deepEqual(await readdir(root), []);
+
+  await writeFile(file, replacement);
+  assert.deepEqual(await save(null), ok({ conflict: replacement }));
+  assert.equal(await readFile(file, 'utf8'), replacement);
+  denyComparison = true;
+  assert.deepEqual(await save(replacement), err('Graph is locked'));
+  assert.equal(await readFile(file, 'utf8'), replacement);
+  denyComparison = false;
+  assert.deepEqual(await save(replacement), ok(true));
+  assert.equal(await readFile(file, 'utf8'), draft);
+  await rm(file);
+  assert.deepEqual(await save(null), ok(true));
+  assert.equal(await readFile(file, 'utf8'), draft);
+  assert.deepEqual(await readdir(root), ['graph.json']);
 });
 
 test('desktop delete treats only missing files as already deleted and reports failure through the adapter', async t => {
@@ -128,6 +218,93 @@ test('desktop rename refuses an occupied name and rolls back if the old name can
   assert.deepEqual(await adapter.renameFile('图/Original.json', 'Renamed'), ok(true));
   assert.deepEqual((await readdir(nested)).sort(), ['Occupied.json', 'Renamed.json']);
   assert.equal(await readFile(path.join(nested, 'Renamed.json'), 'utf8'), 'original');
+});
+
+test('desktop move preserves existing files and reports removal and rollback failures', async t => {
+  let failSourceRemoval = false;
+  let failDestinationCleanup = false;
+  let sourceFile, targetFile;
+  const { root, adapter } = await desktop(t, {
+    unlinkSync(target) {
+      const resolved = path.resolve(target);
+      if (resolved === sourceFile && failSourceRemoval) throw new Error('源文件正在使用');
+      if (resolved === targetFile && failDestinationCleanup) throw new Error('目标副本正在使用');
+      return fsSync.unlinkSync(target);
+    },
+  });
+  const sourceFolder = path.join(root, '源');
+  const targetFolder = path.join(root, '目标');
+  sourceFile = path.join(sourceFolder, '同名.json');
+  targetFile = path.join(targetFolder, '同名.json');
+  await mkdir(sourceFolder);
+  await mkdir(targetFolder);
+  const original = '{"nodes":[{"id":"first"}]}\r\n';
+  await writeFile(sourceFile, original);
+  await writeFile(targetFile, '{"nodes":[{"id":"second"}]}');
+
+  assert.deepEqual(await adapter.moveFile('源/同名.json', '目标'), err('Destination already exists'));
+  assert.equal(await readFile(sourceFile, 'utf8'), original);
+  assert.equal(await readFile(targetFile, 'utf8'), '{"nodes":[{"id":"second"}]}');
+  assert.deepEqual(await adapter.moveFile('源/同名.json', '源'), ok(true));
+  assert.equal(await readFile(sourceFile, 'utf8'), original);
+
+  fsSync.unlinkSync(targetFile);
+  failSourceRemoval = true;
+  assert.deepEqual(await adapter.moveFile('源/同名.json', '目标'), err('源文件正在使用'));
+  assert.equal(await readFile(sourceFile, 'utf8'), original);
+  assert.deepEqual(await readdir(targetFolder), []);
+
+  failDestinationCleanup = true;
+  const incomplete = await adapter.moveFile('源/同名.json', '目标');
+  assert.equal(incomplete.ok, false);
+  assert.match(incomplete.error, /源文件正在使用.*目标副本正在使用/);
+  assert.equal(await readFile(sourceFile, 'utf8'), original);
+  assert.equal(await readFile(targetFile, 'utf8'), original);
+
+  failSourceRemoval = failDestinationCleanup = false;
+  fsSync.unlinkSync(targetFile);
+  assert.deepEqual(await adapter.moveFile('源/同名.json', '目标'), ok(true));
+  assert.deepEqual(await readdir(sourceFolder), []);
+  assert.equal(await readFile(targetFile, 'utf8'), original);
+});
+
+test('desktop cross-device move copies without replacement and preserves a changed source', async t => {
+  let changedAfterCopy = false;
+  let sourceFile, targetFile;
+  const { root, adapter } = await desktop(t, {
+    linkSync() { throw Object.assign(new Error('Cross-device link'), { code: 'EXDEV' }); },
+    copyFileSync(from, to, mode) {
+      assert.equal(mode, fsSync.constants.COPYFILE_EXCL);
+      fsSync.copyFileSync(from, to, mode);
+      if (changedAfterCopy) fsSync.writeFileSync(sourceFile, '{"nodes":[2]}');
+    },
+  });
+  const sourceFolder = path.join(root, 'Source');
+  const targetFolder = path.join(root, 'Destination');
+  sourceFile = path.join(sourceFolder, 'Graph.json');
+  targetFile = path.join(targetFolder, 'Graph.json');
+  await mkdir(sourceFolder);
+  await mkdir(targetFolder);
+  await writeFile(sourceFile, '{"nodes":[1]}');
+  await writeFile(targetFile, 'Existing destination');
+
+  assert.deepEqual(await adapter.moveFile('Source/Graph.json', 'Destination'), err('Destination already exists'));
+  assert.equal(await readFile(targetFile, 'utf8'), 'Existing destination');
+  assert.equal(await readFile(sourceFile, 'utf8'), '{"nodes":[1]}');
+
+  fsSync.unlinkSync(targetFile);
+  changedAfterCopy = true;
+  const conflict = await adapter.moveFile('Source/Graph.json', 'Destination');
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /文件在移动期间已变化.*保留目标文件/);
+  assert.equal(await readFile(sourceFile, 'utf8'), '{"nodes":[2]}');
+  assert.equal(await readFile(targetFile, 'utf8'), '{"nodes":[1]}');
+
+  fsSync.unlinkSync(targetFile);
+  changedAfterCopy = false;
+  assert.deepEqual(await adapter.moveFile('Source/Graph.json', 'Destination'), ok(true));
+  assert.deepEqual(await readdir(sourceFolder), []);
+  assert.equal(await readFile(targetFile, 'utf8'), '{"nodes":[2]}');
 });
 
 test('deleting a graph cannot recursively remove a directory at that path', async t => {

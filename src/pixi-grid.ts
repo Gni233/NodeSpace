@@ -11,6 +11,15 @@ function getCache(layer: Container) {
   return c;
 }
 
+function clearTickLabels(layer: Container): void {
+  for (let index = layer.children.length - 1; index >= 0; index--) {
+    const child = layer.children[index];
+    if (!(child instanceof Text)) continue;
+    layer.removeChildAt(index);
+    child.destroy();
+  }
+}
+
 export function updateGrid(
   gridLayer: Container,
   gw: number,
@@ -30,17 +39,28 @@ export function updateGrid(
     dragY?: number | null;
   }
 ) {
-  const cache = getCache(gridLayer);
   const { gridVis, gridMode = 'line', axisVis, axisTicks, gridSp, gridWidth, nodes, transform, dragX, dragY } = opts;
-  const gridColor = opts.color ?? 0x888888;
+  const gridLods = gridVis || axisVis ? getGridLodLevels(transform.k) : [];
+  const drawGrid = gridVis && gridLods.length > 0;
+  if (!drawGrid && !axisVis) {
+    const cache = _gridLayerCache.get(gridLayer);
+    if (!cache?.gfx) return;
+    cache.gfx.removeFromParent();
+    cache.gfx.destroy();
+    _gridLayerCache.delete(gridLayer);
+    clearTickLabels(gridLayer);
+    return;
+  }
 
-  const hasDrag = dragX != null && dragY != null;
-  const gridLods = getGridLodLevels(transform.k);
+  const cache = getCache(gridLayer);
+  const gridColor = opts.color ?? 0x888888;
+  const drawDots = drawGrid && gridMode === 'dot';
+  const hasDrag = drawDots && dragX != null && dragY != null;
   const dominantSkip = dominantGridSkip(gridLods);
   const gridVisibility = gridLods.reduce((maximum, level) => Math.max(maximum, level.alpha), 0);
 
   // 节点位置哈希，模拟 tick 移动时刷新网格
-  const nodeHash = gridMode === 'dot' && nodes?.length
+  const nodeHash = drawDots && nodes?.length
     ? nodes.reduce((h: number, n: any) => (h * 31 + (Math.round(n.x / 3) * 37 + Math.round(n.y / 3)) | 0) >>> 0, 0)
     : 0;
   // 平移量量化到半格距，避免视界微移时频繁无效重绘；缩放量化到小数点后 2 位
@@ -59,22 +79,6 @@ export function updateGrid(
     gridLayer.addChild(cache.gfx);
   }
   cache.gfx.clear();
-
-  if (!gridVis && !axisVis) {
-    cache.gfx?.removeFromParent();
-    cache.gfx?.destroy();
-    cache.gfx = null;
-    cache.lastKey = '';
-    // 清除旧标签
-    for (let i = gridLayer.children.length - 1; i >= 0; i--) {
-      if (gridLayer.children[i] instanceof Text) {
-        const t = gridLayer.children[i] as Text;
-        gridLayer.removeChildAt(i);
-        t.destroy();
-      }
-    }
-    return;
-  }
 
   const bounds = getVisibleBounds(gw, gh, transform);
   const step = gridSp;
@@ -97,8 +101,8 @@ export function updateGrid(
   const axisPointOnLattice = (coordinate: number, skip: number): boolean => gridIndex(coordinate) % skip === 0;
 
   // 网格层始终锚定世界原点；缩小时各密度层只会单向淡出。
-  if (gridVis && gridLods.length > 0) {
-    if (gridMode === 'dot') {
+  if (drawGrid) {
+    if (drawDots) {
       const dotRadius = gridWorldSize(Math.max(0.55, gridWidth * 1.3), transform.k, 0.55);
       const majorDotRadius = dotRadius * 1.5;
 
@@ -252,14 +256,7 @@ export function updateGrid(
     }
   }
 
-  // 移除旧标签
-  for (let i = gridLayer.children.length - 1; i >= 0; i--) {
-    if (gridLayer.children[i] instanceof Text) {
-      const t = gridLayer.children[i] as Text;
-      gridLayer.removeChildAt(i);
-      t.destroy();
-    }
-  }
+  clearTickLabels(gridLayer);
   // 刻度标签只跟随当前占主导的密度层，避免重复文字。
   if (axisTicks && gridLods.length > 0) {
     const tickStep = step * 5 * dominantSkip;

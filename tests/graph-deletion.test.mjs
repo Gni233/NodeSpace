@@ -37,7 +37,7 @@ function fixture(graph, index = 0) {
   const primaryRuntime = new GraphRuntime('primary.json', index === 0 ? graph : { nodes: [], edges: [], groups: [] }, new UndoManager());
   const runtime = index === 0 ? primaryRuntime : new GraphRuntime('extra.json', graph, new UndoManager());
   const pane = { index, runtime, undoManager: runtime.undoManager, selNode: 'b', selEdge: 0, selGroup: null, structureView: null };
-  const state = { focused: pane, saves: [], refreshed: [], clears: 0, toasts: [] };
+  const state = { focused: pane, saves: [], refreshed: [], retiredMedia: [], clears: 0, toasts: [] };
   const context = {
     PANE_LEFT: 0, primaryRuntime,
     ...structures, ...groups,
@@ -46,6 +46,7 @@ function fixture(graph, index = 0) {
     focusedPaneState: () => state.focused,
     originalEdgeIndexForPane: (owner, index) => views.getPaneOriginalEdgeIndex(owner.structureView, index),
     clearEd: () => { state.clears++; },
+    retainRuntimeMedia: (runtime, keep) => state.retiredMedia.push({ runtime, ids: ['a', 'b', 'c'].filter(id => !keep(id)) }),
     reinitializeRuntimeViews: runtime => state.refreshed.push(runtime),
     scheduleSaveForRuntime: runtime => state.saves.push({ runtime, graph: JSON.parse(serializeGraphSnapshot(runtime.graph)) }),
     showToast: (...message) => state.toasts.push(message),
@@ -80,6 +81,7 @@ test('node deletion removes incident edges immediately and undoes and redoes as 
   assert.deepEqual(graph.edges, [before.edges[2]]);
   assert.deepEqual(graph.groups, before.groups);
   assert.deepEqual(f.state.saves[0].graph.edges, [before.edges[2]]);
+  assert.deepEqual(f.state.retiredMedia, [{ runtime: f.runtime, ids: ['b'] }]);
   assert.equal(f.state.saves[0].runtime, f.runtime);
   assert.equal(f.state.clears, 1);
   assert.equal(f.pane.undoManager.undo(graph), true);

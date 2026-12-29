@@ -44,13 +44,14 @@ function decodeLinkPart(value) {
   try { return decodeURIComponent(clean); } catch { return clean; }
 }
 
-function splitLinkTarget(value) {
-  const decoded = decodeLinkPart(value);
-  if (decoded.startsWith('^^')) return { target: '', block: decoded.slice(2).trim(), search: true };
-  const hash = decoded.indexOf('#');
-  const target = decodeLinkPart(hash >= 0 ? decoded.slice(0, hash) : decoded).replace(/\?.*$/, '');
+function splitLinkTarget(value, syntax) {
+  // In a Markdown URL, an encoded delimiter belongs to its filename or fragment.
+  const destination = syntax === 'markdown' ? value.trim() : decodeLinkPart(value);
+  if (destination.startsWith('^^')) return { target: '', block: destination.slice(2).trim(), search: true };
+  const hash = destination.indexOf('#');
+  const target = decodeLinkPart((hash >= 0 ? destination.slice(0, hash) : destination).replace(/\?.*$/, ''));
   if (hash < 0) return { target };
-  const fragment = decodeLinkPart(decoded.slice(hash + 1)).trim();
+  const fragment = decodeLinkPart(destination.slice(hash + 1)).trim();
   if (!target && (fragment.startsWith('#') || fragment.startsWith('^') && !/^[A-Za-z\d-]+$/.test(fragment.slice(1)))) {
     return { target, heading: fragment, search: true };
   }
@@ -58,22 +59,41 @@ function splitLinkTarget(value) {
   return fragment ? { target, heading: fragment } : { target };
 }
 
-function markdownDestination(value) {
-  const trimmed = String(value || '').trim();
-  if (trimmed.startsWith('<')) {
-    const close = trimmed.indexOf('>');
-    if (close > 0) return trimmed.slice(1, close);
+const MARKDOWN_LINK_END = /^(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*\)/;
+const MAX_MARKDOWN_LINK_NESTING = 32;
+
+function markdownDestinationAt(line, start) {
+  const rest = line.slice(start);
+  if (/^[ \t]*</.test(rest)) {
+    const destination = rest.match(/^[ \t]*<((?:\\.|[^<>\\])*)>/);
+    if (!destination) return;
+    const close = rest.slice(destination[0].length).match(MARKDOWN_LINK_END);
+    if (close) return { value: destination[1], end: start + destination[0].length + close[0].length };
+    return;
   }
-  const title = trimmed.match(/^(.*?)(?:\s+["'][^"']*["'])\s*$/);
-  return (title?.[1] || trimmed).trim();
+
+  let depth = 0;
+  for (let cursor = 0; cursor < rest.length; cursor++) {
+    const character = rest[cursor];
+    if (character === '\\' && /[\\()<>]/.test(rest[cursor + 1] || '')) {
+      cursor++;
+      continue;
+    }
+    if (depth === 0 && /[ \t)]/.test(character)) {
+      const close = rest.slice(cursor).match(MARKDOWN_LINK_END);
+      if (close) return { value: rest.slice(0, cursor).trim(), end: start + cursor + close[0].length };
+      while (/[ \t]/.test(rest[cursor + 1] || '')) cursor++;
+    }
+    if (character === '(' && ++depth > MAX_MARKDOWN_LINK_NESTING) return;
+    if (character === ')') depth--;
+  }
 }
 
 /** Lightweight scan metadata. The renderer owns authoritative resolution; the
  * desktop scanner only records occurrences while the file is already in RAM. */
 function extractObsidianLinks(markdown) {
-  const lines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const lines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const links = [];
-  let fenced = false;
   let fenceMarker = '';
   let inComment = false;
   let frontmatter = lines[0]?.trim() === '---';
@@ -84,13 +104,15 @@ function extractObsidianLinks(markdown) {
       if (index > 0 && original.trim() === '---') frontmatter = false;
       continue;
     }
-    const fence = original.match(/^\s*(```+|~~~+)/);
-    if (fence) {
-      if (!fenced) { fenced = true; fenceMarker = fence[1][0]; }
-      else if (fence[1][0] === fenceMarker) { fenced = false; fenceMarker = ''; }
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(original);
+    if (fenceMarker) {
+      if (fence && fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length && !fence[2].trim()) fenceMarker = '';
       continue;
     }
-    if (fenced) continue;
+    if (fence && (fence[1][0] === '~' || !fence[2].includes('`'))) {
+      fenceMarker = fence[1];
+      continue;
+    }
     let line = original;
     if (inComment) {
       const end = line.indexOf('-->');
@@ -107,19 +129,24 @@ function extractObsidianLinks(markdown) {
       const pipe = match[2].indexOf('|');
       const destination = pipe >= 0 ? match[2].slice(0, pipe) : match[2];
       const alias = pipe >= 0 ? match[2].slice(pipe + 1).trim() : '';
-      const parts = splitLinkTarget(destination);
+      const parts = splitLinkTarget(destination, 'wikilink');
       links.push({
         raw: match[0], syntax: 'wikilink', disposition: match[1] ? 'embed' : 'link', target: parts.target,
         ...(parts.heading ? { heading: parts.heading } : {}), ...(parts.block ? { block: parts.block } : {}),
         ...(alias ? { alias } : {}), ...(parts.search ? { search: true } : {}), line: index + 1, column: (match.index || 0) + 1, ...(sourceHeading ? { sourceHeading } : {}),
       });
     }
-    for (const match of line.matchAll(/(!?)\[([^\]\n]*)\]\(([^)\n]+)\)/g)) {
-      const destination = markdownDestination(match[3]);
+    const markdownLink = /(!?)\[([^\]\n]*)\]\(/g;
+    let match;
+    while ((match = markdownLink.exec(line))) {
+      const parsed = markdownDestinationAt(line, markdownLink.lastIndex);
+      if (!parsed) continue;
+      markdownLink.lastIndex = parsed.end;
+      const destination = parsed.value.replace(/\\([\\()<>])/g, '$1').trim();
       if (!destination || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(destination)) continue;
-      const parts = splitLinkTarget(destination);
+      const parts = splitLinkTarget(destination, 'markdown');
       links.push({
-        raw: match[0], syntax: 'markdown', disposition: match[1] ? 'embed' : 'link', target: parts.target,
+        raw: line.slice(match.index, parsed.end), syntax: 'markdown', disposition: match[1] ? 'embed' : 'link', target: parts.target,
         ...(parts.heading ? { heading: parts.heading } : {}), ...(parts.block ? { block: parts.block } : {}),
         ...(match[2].trim() ? { alias: match[2].trim() } : {}), line: index + 1,
         column: (match.index || 0) + 1,
@@ -160,7 +187,27 @@ function markdownExcerpt(markdown, limit = 280) {
   return text.length > limit ? `${text.slice(0, Math.max(1, limit - 1)).trimEnd()}…` : text;
 }
 
-function scanVault(rootPath, graphFolderRelative) {
+function describeNote(common, markdown) {
+  const documentTitle = markdownDocumentTitle(markdown);
+  return {
+    ...common,
+    kind: 'markdown',
+    title: path.basename(common.name, path.extname(common.name)),
+    ...(documentTitle ? { documentTitle } : {}),
+    aliases: markdownAliases(markdown),
+    excerpt: markdownExcerpt(markdown),
+    links: extractObsidianLinks(markdown),
+    headingCount: countMarkdownHeadings(markdown),
+    charCount: markdown.length,
+    hasFrontmatter: /^---\s*\r?\n/.test(markdown),
+  };
+}
+
+function readMarkdownNote(absolutePath, common) {
+  return describeNote(common, fs.readFileSync(absolutePath, 'utf8'));
+}
+
+function scanVault(rootPath, graphFolderRelative, readNote = readMarkdownNote) {
   const root = path.resolve(rootPath);
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
     throw new Error('Vault directory not found');
@@ -189,29 +236,22 @@ function scanVault(rootPath, graphFolderRelative) {
       }
       if (!entry.isFile()) continue;
       const extension = path.extname(entry.name).toLowerCase();
+      const isGraph = extension === '.json' && (absolutePath === graphDirectory || absolutePath.startsWith(graphDirectory + path.sep));
+      const mediaKind = MEDIA_EXTENSIONS.get(extension);
+      if (extension !== '.md' && !isGraph && !mediaKind) continue;
       let stat;
-      try { stat = fs.statSync(absolutePath); } catch { continue; }
-      const common = { path: relativePath, name: entry.name, size: stat.size, mtime: stat.mtimeMs };
+      try { stat = fs.statSync(absolutePath, { bigint: true }); } catch { continue; }
+      const fileId = stat.ino > 0n ? `${stat.dev}:${stat.ino}` : undefined;
+      const mtime = Number(stat.mtimeMs) + Number(stat.mtimeNs % 1_000_000n) / 1e6;
+      const common = { path: relativePath, name: entry.name, size: Number(stat.size), mtime,
+        ...(fileId ? { fileId } : {}) };
       if (extension === '.md') {
-        let markdown = '';
-        try { markdown = fs.readFileSync(absolutePath, 'utf8'); } catch {}
-        const documentTitle = markdownDocumentTitle(markdown);
-        notes.push({
-          ...common,
-          kind: 'markdown',
-          title: path.basename(entry.name, path.extname(entry.name)),
-          ...(documentTitle ? { documentTitle } : {}),
-          aliases: markdownAliases(markdown),
-          excerpt: markdownExcerpt(markdown),
-          links: extractObsidianLinks(markdown),
-          headingCount: countMarkdownHeadings(markdown),
-          charCount: markdown.length,
-          hasFrontmatter: /^---\s*\r?\n/.test(markdown),
-        });
-      } else if (extension === '.json' && (absolutePath === graphDirectory || absolutePath.startsWith(graphDirectory + path.sep))) {
+        try { notes.push(readNote(absolutePath, common, stat)); }
+        catch { notes.push(describeNote(common, '')); }
+      } else if (isGraph) {
         graphs.push({ ...common, kind: 'graph' });
-      } else if (MEDIA_EXTENSIONS.has(extension)) {
-        attachments.push({ ...common, kind: MEDIA_EXTENSIONS.get(extension) });
+      } else {
+        attachments.push({ ...common, kind: mediaKind });
       }
     }
   };
@@ -237,11 +277,46 @@ function scanVault(rootPath, graphFolderRelative) {
   };
 }
 
+function sameFileVersion(previous, current) {
+  return previous.dev === current.dev && previous.ino === current.ino
+    && previous.size === current.size && previous.mtimeMs === current.mtimeMs
+    && previous.ctimeMs === current.ctimeMs && previous.mode === current.mode
+    && previous.mtimeNs === current.mtimeNs && previous.ctimeNs === current.ctimeNs;
+}
+
+/** Retain metadata only for readable notes still present in the latest scan of this Vault. */
+function createVaultScanner() {
+  let lastRoot;
+  let cachedNotes = new Map();
+  return (rootPath, graphFolderRelative) => {
+    const root = path.resolve(rootPath);
+    const previous = root === lastRoot ? cachedNotes : new Map();
+    const next = new Map();
+    const index = scanVault(root, graphFolderRelative, (absolutePath, common, stat) => {
+      const cached = previous.get(common.path);
+      let note;
+      if (cached && sameFileVersion(cached.stat, stat)) {
+        fs.accessSync(absolutePath, fs.constants.R_OK);
+        note = cached.note;
+      } else {
+        note = readMarkdownNote(absolutePath, common);
+      }
+      next.set(common.path, { stat, note });
+      return note;
+    });
+    cachedNotes = next;
+    lastRoot = root;
+    return index;
+  };
+}
+
 module.exports = {
   MEDIA_EXTENSIONS,
   countMarkdownHeadings,
+  createVaultScanner,
   extractObsidianLinks,
   markdownExcerpt,
   normalizeRelativePath,
+  sameFileVersion,
   scanVault,
 };

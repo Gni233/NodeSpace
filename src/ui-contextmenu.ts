@@ -48,6 +48,8 @@ let disposeCurrentMenu: (() => void) | undefined;
 const openMenus = new ContextMenuTree<HTMLElement>();
 
 export interface ContextMenuItem {
+  /** Inspect the current box selection in another surface, then return to it. */
+  preserveSelection?: boolean;
   id?: string;
   label?: string;
   action?: () => void;
@@ -64,6 +66,8 @@ export interface ContextWheelOptions {
   scope?: string;
   returnFocus?: HTMLElement | null | (() => HTMLElement | null | undefined);
   clearSelection?: boolean;
+  onDismiss?: () => void;
+  selectionCanvas?: HTMLCanvasElement;
 }
 
 type ContextMenuKeyboard = ContextWheelOptions;
@@ -78,7 +82,8 @@ function restoreMenuFocus(keyboard?: ContextMenuKeyboard) {
   (typeof target === 'function' ? target() : target)?.focus({ preventScroll: true });
 }
 
-export function closeContextMenu() {
+function removeContextMenu() {
+  const keyboard = currentMenuKeyboard;
   openMenus.closeAll();
   disposeCurrentMenu?.();
   disposeCurrentMenu = undefined;
@@ -87,6 +92,15 @@ export function closeContextMenu() {
   document.removeEventListener("pointerdown", onDocPointerDown);
   document.removeEventListener("touchstart", onDocTouchStart);
   window.removeEventListener("keydown", onKeyDown, true);
+  return keyboard;
+}
+
+export function closeContextMenu() {
+  removeContextMenu()?.onDismiss?.();
+}
+
+export function closeContextMenuForCanvasGesture(canvas: HTMLCanvasElement) {
+  if (currentMenuKeyboard?.selectionCanvas !== canvas) closeContextMenu();
 }
 
 export function hasOpenContextMenu(): boolean {
@@ -98,35 +112,37 @@ function clearMenuSelection(keyboard?: ContextMenuKeyboard) {
 }
 
 function activateContextMenuItem(item: ContextMenuItem, keyboard?: ContextMenuKeyboard) {
-  if (keyboard?.clearSelection === false) {
-    closeContextMenu();
+  if (item.preserveSelection || keyboard?.clearSelection === false) {
+    removeContextMenu();
     restoreMenuFocus(keyboard);
     item.action?.();
     return;
   }
   item.action?.();
-  closeContextMenu();
+  removeContextMenu();
   clearMenuSelection(keyboard);
   if (document.activeElement === document.body) restoreMenuFocus(keyboard);
 }
 
-function dismissCurrentMenu() {
+function dismissCurrentMenu(clearSelection = true) {
   const keyboard = currentMenuKeyboard;
   closeContextMenu();
-  clearMenuSelection(keyboard);
+  if (clearSelection) clearMenuSelection(keyboard);
   restoreMenuFocus(keyboard);
 }
 
+function dismissOutsideMenu(target: EventTarget | null) {
+  const canvas = currentMenuKeyboard?.selectionCanvas;
+  if (!currentMenu || openMenus.contains(target as Node | null) || target === canvas) return;
+  dismissCurrentMenu(!canvas);
+}
+
 function onDocPointerDown(e: PointerEvent) {
-  if (currentMenu && !openMenus.contains(e.target as Node | null)) {
-    dismissCurrentMenu();
-  }
+  dismissOutsideMenu(e.target);
 }
 
 function onDocTouchStart(e: TouchEvent) {
-  if (currentMenu && !openMenus.contains(e.target as Node | null)) {
-    dismissCurrentMenu();
-  }
+  dismissOutsideMenu(e.target);
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -163,8 +179,9 @@ function mountContextMenu(container: HTMLElement, menu: HTMLElement, keyboard?: 
 
 const menuInset = 8;
 
-function getMenuBounds(container: HTMLElement) {
+function getMenuBounds(container: HTMLElement, canvas?: HTMLCanvasElement) {
   const rect = container.getBoundingClientRect();
+  const canvasRect = canvas?.getBoundingClientRect();
   const viewport = window.visualViewport;
   const left = viewport?.offsetLeft ?? 0;
   const top = viewport?.offsetTop ?? 0;
@@ -172,10 +189,35 @@ function getMenuBounds(container: HTMLElement) {
   const safeInset = (side: 'left' | 'top' | 'right' | 'bottom') =>
     parseFloat(styles?.getPropertyValue(`--fg-wheel-safe-${side}`) ?? '') || 0;
   return {
-    left: Math.max(0, left + safeInset('left') - rect.left),
-    top: Math.max(0, top + safeInset('top') - rect.top),
-    right: Math.min(rect.width, left + (viewport?.width ?? window.innerWidth) - safeInset('right') - rect.left),
-    bottom: Math.min(rect.height, top + (viewport?.height ?? window.innerHeight) - safeInset('bottom') - rect.top),
+    left: Math.max(0, left + safeInset('left') - rect.left, (canvasRect?.left ?? rect.left) - rect.left),
+    top: Math.max(0, top + safeInset('top') - rect.top, (canvasRect?.top ?? rect.top) - rect.top),
+    right: Math.min(canvasRect ? canvasRect.right - rect.left : rect.width,
+      rect.width, left + (viewport?.width ?? window.innerWidth) - safeInset('right') - rect.left),
+    bottom: Math.min(canvasRect ? canvasRect.bottom - rect.top : rect.height,
+      rect.height, top + (viewport?.height ?? window.innerHeight) - safeInset('bottom') - rect.top),
+  };
+}
+
+function watchSelectionMenu(canvas: HTMLCanvasElement | undefined, reposition: () => void) {
+  if (!canvas) return;
+  let frame = 0;
+  const resize = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      reposition();
+    });
+  };
+  const viewport = window.visualViewport;
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(resize);
+  observer?.observe(canvas);
+  window.addEventListener('resize', resize);
+  viewport?.addEventListener('resize', resize);
+  return () => {
+    if (frame) cancelAnimationFrame(frame);
+    observer?.disconnect();
+    window.removeEventListener('resize', resize);
+    viewport?.removeEventListener('resize', resize);
   };
 }
 
@@ -183,8 +225,9 @@ function clampMenuOffset(offset: number, min: number, max: number) {
   return Math.max(min, Math.min(offset, max));
 }
 
-function placeContextList(container: HTMLElement, menu: HTMLElement, x: number, y: number, anchor?: DOMRectReadOnly) {
-  const bounds = getMenuBounds(container);
+function placeContextList(container: HTMLElement, menu: HTMLElement, x: number, y: number, anchor?: DOMRectReadOnly,
+  canvas?: HTMLCanvasElement) {
+  const bounds = getMenuBounds(container, canvas);
   const maxX = bounds.right - menu.offsetWidth - menuInset;
   if (anchor) {
     const origin = container.getBoundingClientRect();
@@ -217,7 +260,7 @@ export function showContextMenu(
   menu.setAttribute('data-menu', 'context');
   const configureList = (list: HTMLElement) => {
     if (!keyboard) return;
-    const bounds = getMenuBounds(container);
+    const bounds = getMenuBounds(container, keyboard.selectionCanvas);
     list.classList.add('fg-node-wheel-list');
     list.setAttribute('role', 'menu');
     if (keyboard.label) list.setAttribute('aria-label', keyboard.label);
@@ -294,7 +337,7 @@ export function showContextMenu(
           openMenus.closeAllExcept(menu);
           container.appendChild(sub);
           openMenus.register(sub);
-          placeContextList(container, sub, x, y, new DOMRect(list.left, anchor.top, list.width, anchor.height));
+          placeContextList(container, sub, x, y, new DOMRect(list.left, anchor.top, list.width, anchor.height), keyboard?.selectionCanvas);
           first?.focus({ preventScroll: true });
         } else {
           activateContextMenuItem(item, keyboard);
@@ -324,8 +367,16 @@ export function showContextMenu(
     return focusable[0];
   };
   const first = buildItems(menu, items);
-  mountContextMenu(container, menu, keyboard);
-  placeContextList(container, menu, x, y);
+  const placeList = () => placeContextList(container, menu, x, y, undefined, keyboard?.selectionCanvas);
+  const stopWatching = watchSelectionMenu(keyboard?.selectionCanvas, () => {
+    const focusWasInside = openMenus.contains(document.activeElement);
+    openMenus.closeAllExcept(menu);
+    configureList(menu);
+    placeList();
+    if (focusWasInside && !menu.contains(document.activeElement)) first?.focus({ preventScroll: true });
+  });
+  mountContextMenu(container, menu, keyboard, stopWatching);
+  placeList();
   first?.focus({ preventScroll: true });
 }
 
@@ -335,8 +386,36 @@ const outerWheelGap = 7;
 const outerWheelWidth = 59;
 const minWedgeCaptionWidth = 52;
 const hoverDelay = 85;
+const touchDragThreshold = 10;
+
+function isTouchClick(event: MouseEvent) {
+  return (event as PointerEvent).pointerType === 'touch'
+    || (event as MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents === true;
+}
+
+function guardTouchClick({ clientX, clientY }: PointerEvent) {
+  // Chromium may send the release click to the element exposed by the closing menu.
+  function clear() {
+    clearTimeout(timer);
+    window.removeEventListener('click', onClick, true);
+    window.removeEventListener('pointerdown', clear, true);
+  }
+
+  function onClick(event: MouseEvent) {
+    if (!event.detail || Math.hypot(event.clientX - clientX, event.clientY - clientY) > touchDragThreshold) return;
+    clear();
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  const timer = setTimeout(clear, 350);
+  window.addEventListener('click', onClick, true);
+  window.addEventListener('pointerdown', clear, true);
+}
+
 const nodeWheelIcons: Record<string, string> = {
   edit: '<path d="M3.5 15.5h3l8.7-8.7-3-3-8.7 8.7v3Zm7.1-10.1 3 3"/>',
+  search: '<circle cx="7.8" cy="7.8" r="4.4"/><path d="m11 11 3.6 3.6"/>',
   open: '<path d="M10 3.5h5.5V9M15.5 3.5l-7 7M7 5H4.5A1.5 1.5 0 0 0 3 6.5v7A1.5 1.5 0 0 0 4.5 15h7a1.5 1.5 0 0 0 1.5-1.5V11"/>',
   child: '<path d="M9 3.5v11m-5.5-5.5h11"/>',
   link: '<path d="m7.2 10.8 3.6-3.6M6.4 8.2l-2 2a2.5 2.5 0 0 0 3.5 3.5l2-2m0-5.8 2-2a2.5 2.5 0 0 1 3.5 3.5l-2 2"/>',
@@ -391,6 +470,7 @@ interface WheelDrag {
   startY: number;
   sourceRing: WheelRing;
   source: WheelButton;
+  cancelTap?: () => void;
   status?: HTMLElement;
   drop?: WheelDrop;
 }
@@ -407,7 +487,7 @@ function wheelSectorPath(shape: WheelShape, gap: number) {
   const large = end - start > Math.PI ? 1 : 0;
   const point = (theta: number, r: number) =>
     `${(center + r * Math.cos(theta)).toFixed(2)} ${(center + r * Math.sin(theta)).toFixed(2)}`;
-  return `path("M ${point(start, outer)} A ${outer} ${outer} 0 ${large} 1 ${point(end, outer)} L ${point(end, inner)} A ${inner} ${inner} 0 ${large} 0 ${point(start, inner)} Z")`;
+  return `M ${point(start, outer)} A ${outer} ${outer} 0 ${large} 1 ${point(end, outer)} L ${point(end, inner)} A ${inner} ${inner} 0 ${large} 0 ${point(start, inner)} Z`;
 }
 
 function wheelBounds({ inner, outer, angle, sweep }: WheelShape): WheelBounds {
@@ -448,7 +528,7 @@ export function showContextWheel(
   options: ContextWheelOptions = {},
 ) {
   const keyboard = menuKeyboard({ label: '节点操作', ...options });
-  const bounds = getMenuBounds(container);
+  let bounds = getMenuBounds(container, keyboard.selectionCanvas);
   const compact = bounds.right - bounds.left < 520 || bounds.bottom - bounds.top < 460;
   const primary = commands.filter(({ item }) => !item.separator && !item.disabled && item.label && (item.action || item.children?.length));
   if (primary.length && remaining.some(item => !item.separator && item.label)) {
@@ -524,12 +604,16 @@ export function showContextWheel(
       if (focus) focusRing(existing);
       return existing;
     }
+    if (!focus && rings.slice(depth + 1).some(({ element }) => element.contains(document.activeElement))) {
+      trigger.button.focus({ preventScroll: true });
+    }
     trimRings(depth + 1);
     const { entry, sector } = trigger;
     if (!entry.children?.length) return;
     const shape = wheelShape(entry.children.length, compact, sector);
     if (!fitWheel(shape)) {
       if (allowFallback) {
+        removeContextMenu();
         showContextMenu(container, centerX + trigger.x, centerY + trigger.y, asContextMenuItems(entry.children), { ...keyboard, label: entry.item.label });
       }
       return;
@@ -588,6 +672,7 @@ export function showContextWheel(
     trimRings(0);
     const shape = wheelShape(entries.length, compact);
     if (!fitWheel(shape)) {
+      removeContextMenu();
       showContextMenu(container, centerX, centerY, asContextMenuItems(entries), keyboard);
       return;
     }
@@ -613,19 +698,29 @@ export function showContextWheel(
     window.removeEventListener('pointermove', onDragMove, true);
     window.removeEventListener('pointerup', onDragUp, true);
     window.removeEventListener('pointercancel', onDragCancel, true);
+    window.removeEventListener('pointerdown', onDragAdditionalPointer, true);
     window.removeEventListener('blur', abortDrag);
   }
 
   function abortDrag() {
     if (drag?.status) suppressNextClick = true;
+    drag?.cancelTap?.();
     cancelDrag();
+  }
+
+  function onDragAdditionalPointer(event: PointerEvent) {
+    if (drag?.cancelTap && event.pointerType === 'touch' && event.pointerId !== drag.pointerId) abortDrag();
   }
 
   function onDragMove(event: PointerEvent) {
     const active = drag;
     if (!active || event.pointerId !== active.pointerId) return;
     if (!(event.buttons & 1)) { abortDrag(); return; }
-    if (!active.status && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 8) return;
+    if (!active.status) {
+      const distance = Math.hypot(event.clientX - active.startX, event.clientY - active.startY);
+      if (active.cancelTap ? distance <= touchDragThreshold : distance < 8) return;
+      active.cancelTap?.();
+    }
     event.preventDefault();
     event.stopPropagation();
     pointerPosition = { x: event.clientX, y: event.clientY };
@@ -652,14 +747,15 @@ export function showContextWheel(
   }
 
   function onDragUp(event: PointerEvent) {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    const moving = !!drag.status;
-    const drop = drag.drop;
+    const active = drag;
+    if (!active || event.pointerId !== active.pointerId) return;
     cancelDrag();
-    if (!moving) return;
+    if (!active.status) return;
     event.preventDefault();
     event.stopPropagation();
+    if (active.cancelTap) guardTouchClick(event);
     suppressNextClick = true;
+    const drop = active.drop;
     if (drop && moveWheelEntry(entries, drop.move)) {
       order.save(drop.move);
       renderMovedEntry(drop.move.key);
@@ -678,6 +774,7 @@ export function showContextWheel(
     const sweep = shape.sweep / items.length;
     const ring: WheelRing = { element, buttons: [], shape, anchor };
     const start = shape.angle - shape.sweep / 2 + sweep / 2;
+    const glassSectors: string[] = [];
     ring.buttons = items.map((entry, index) => {
       const { item, icon } = entry;
       const angle = start + index * sweep;
@@ -699,7 +796,9 @@ export function showContextWheel(
       }
       button.style.setProperty('--fg-wheel-x', `${x}px`);
       button.style.setProperty('--fg-wheel-y', `${y}px`);
-      button.style.setProperty('--fg-wheel-sector', wheelSectorPath(sector, 0.018));
+      const sectorPath = wheelSectorPath(sector, 0.018);
+      glassSectors.push(sectorPath);
+      button.style.setProperty('--fg-wheel-sector', `path("${sectorPath}")`);
       const captionHeight = item.swatch || icon ? 48 : 28;
       const radialRoom = 2 * Math.min(shape.caption - shape.inner, shape.outer - shape.caption) - 4;
       const tangentRoom = 2 * shape.caption * Math.sin(Math.min(Math.PI / 2, sweep / 2)) - 8;
@@ -739,23 +838,28 @@ export function showContextWheel(
         hovered = null;
         clearTimeout(hoverTimer);
       });
-      let touchPressed = false;
-      button.addEventListener('pointercancel', () => { touchPressed = false; });
+      let touchPress: { id: number; x: number; y: number } | undefined;
+      let touchHandled = false;
+      button.addEventListener('pointercancel', () => { touchPress = undefined; });
       button.addEventListener('pointerdown', event => {
-        touchPressed = event.pointerType === 'touch';
-        if (event.button !== 0 || touchPressed || button.disabled) return;
+        if (event.button !== 0 || button.disabled || !event.isPrimary) return;
         cancelDrag();
         clearTimeout(hoverTimer);
         suppressNextClick = false;
-        drag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, sourceRing: ring, source: control };
+        touchHandled = false;
+        let cancelTap: WheelDrag['cancelTap'];
+        if (event.pointerType === 'touch') {
+          touchPress = { id: event.pointerId, x: event.clientX, y: event.clientY };
+          cancelTap = () => { touchPress = undefined; touchHandled = true; };
+          window.addEventListener('pointerdown', onDragAdditionalPointer, true);
+        }
+        drag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, sourceRing: ring, source: control, cancelTap };
         window.addEventListener('pointermove', onDragMove, { capture: true, passive: false });
         window.addEventListener('pointerup', onDragUp, true);
         window.addEventListener('pointercancel', onDragCancel, true);
         window.addEventListener('blur', abortDrag);
       });
-      button.onclick = () => {
-        const touch = touchPressed;
-        touchPressed = false;
+      const activate = (touch: boolean) => {
         if (button.disabled) return;
         clearTimeout(hoverTimer);
         if (entry.children) {
@@ -770,9 +874,25 @@ export function showContextWheel(
         }
         activateContextMenuItem(item, keyboard);
       };
+      button.addEventListener('pointerup', event => {
+        if (!touchPress || touchPress.id !== event.pointerId) return;
+        const { x, y } = touchPress;
+        touchPress = undefined;
+        touchHandled = true;
+        if (Math.hypot(event.clientX - x, event.clientY - y) <= touchDragThreshold
+          && button.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+          guardTouchClick(event);
+          activate(true);
+        }
+      });
+      button.onclick = event => {
+        if (event.detail && (touchHandled || isTouchClick(event))) return;
+        activate(false);
+      };
       element.appendChild(button);
       return control;
     });
+    element.style.setProperty('--fg-wheel-glass', `path("${glassSectors.join(' ')}")`);
     rings.push(ring);
     wheel.appendChild(element);
     return ring;
@@ -828,9 +948,24 @@ export function showContextWheel(
     event.preventDefault();
     event.stopPropagation();
   }, true);
+  const firstRing = addRing(entries, primaryShape);
   closeContextMenu();
-  mountContextMenu(container, wheel, keyboard, () => { clearTimeout(hoverTimer); cancelDrag(); });
-  focusRing(addRing(entries, primaryShape));
+  const stopWatching = watchSelectionMenu(keyboard.selectionCanvas, () => {
+    bounds = getMenuBounds(container, keyboard.selectionCanvas);
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
+    const focusWasInside = wheel.contains(document.activeElement);
+    while (!fitWheel(rings[0].shape)) {
+      if (rings.length === 1) {
+        removeContextMenu();
+        showContextMenu(container, centerX, centerY, customized ? asContextMenuItems(entries) : fallbackItems, keyboard);
+        return;
+      }
+      trimRings(rings.length - 1);
+    }
+    if (focusWasInside && !wheel.contains(document.activeElement)) focusRing(rings[rings.length - 1]);
+  });
+  mountContextMenu(container, wheel, keyboard, () => { clearTimeout(hoverTimer); cancelDrag(); stopWatching?.(); });
+  focusRing(firstRing);
 }
 
 export const showNodeContextWheel = showContextWheel;

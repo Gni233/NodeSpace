@@ -21,7 +21,11 @@ export const sharedState = {
 
   /** 聚焦模式锁存的悬停目标；仅在进入下一节点或点击节点外区域时变化 */
   get focusHoverNodeId() { return _focusHoverNodeId; },
-  set focusHoverNodeId(id: string | null) { _focusHoverNodeId = id; },
+  set focusHoverNodeId(id: string | null) {
+    _focusHoverNodeId = id;
+    if (id === null) this.focusHoverCanvas = null;
+  },
+  focusHoverCanvas: null as HTMLCanvasElement | null,
 
   get selectedNodeIds() { return _selectedNodeIdsFn?.() ?? []; },
   /** 设置 selectedNodeIds 查询函数 */
@@ -61,6 +65,7 @@ export const sharedState = {
   /** 鼠标在世界坐标系中的位置 */
   mouseWorldX: 0,
   mouseWorldY: 0,
+  hoverCanvas: null as HTMLCanvasElement | null,
 
   /** 每帧重新检测鼠标下节点（防止节点移出后 hover 不更新） */
   reevaluateHover: null as (() => void) | null,

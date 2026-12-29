@@ -7,6 +7,8 @@ export type MarkdownProjectionTarget =
 export interface MarkdownProjectionEdit {
   title?: string;
   body?: string;
+  /** The live editor has already carried source line endings through its edits. */
+  preserveBodyLineEndings?: boolean;
 }
 
 export interface MarkdownProjectionFields {
@@ -19,7 +21,7 @@ interface TextRange { start: number; end: number }
 const key = (value: string) => value.trim().toLocaleLowerCase('zh-CN');
 const normalizeNewlines = (value: string) => value.replace(/\r\n|\r/g, '\n');
 
-function projectionRanges(markdown: string, target: MarkdownProjectionTarget): {
+export function markdownProjectionRanges(markdown: string, target: MarkdownProjectionTarget): {
   title?: TextRange; body: TextRange;
 } | null {
   if (target.kind === 'document') {
@@ -42,7 +44,7 @@ function projectionRanges(markdown: string, target: MarkdownProjectionTarget): {
 
 /** Read the exact source slice presented by an editable Vault projection. */
 export function readMarkdownProjection(markdown: string, target: MarkdownProjectionTarget): MarkdownProjectionFields | null {
-  const ranges = projectionRanges(markdown, target);
+  const ranges = markdownProjectionRanges(markdown, target);
   if (!ranges) return null;
   return {
     ...(ranges.title ? { title: markdown.slice(ranges.title.start, ranges.title.end) } : {}),
@@ -56,7 +58,7 @@ export function replaceMarkdownProjection(
   target: MarkdownProjectionTarget,
   edit: MarkdownProjectionEdit,
 ): string | null {
-  const ranges = projectionRanges(markdown, target);
+  const ranges = markdownProjectionRanges(markdown, target);
   if (!ranges) return null;
   const title = edit.title?.trim();
   if (edit.title !== undefined && (!ranges.title || !title || /[\r\n]/.test(edit.title))) return null;
@@ -67,13 +69,18 @@ export function replaceMarkdownProjection(
     const existing = markdown.slice(start, end);
     const requested = normalizeNewlines(edit.body);
     if (requested !== normalizeNewlines(existing)) {
-      const newline = existing.match(/\r\n|\r|\n/)?.[0] ?? markdown.match(/\r\n|\r|\n/)?.[0] ?? '\n';
-      let body = requested.replace(/\n/g, newline);
       const before = markdown.slice(0, start);
+      const existingNewline = existing.match(/\r\n|\r|\n/)?.[0];
+      const newline = existingNewline ?? /(\r\n|\r|\n)[^\r\n]*$/.exec(before)?.[1]
+        ?? markdown.slice(end).match(/\r\n|\r|\n/)?.[0] ?? '\n';
+      // With no break in the original slice, borrow the surrounding file's convention.
+      let body = edit.preserveBodyLineEndings && existingNewline ? edit.body : requested.replace(/\n/g, newline);
       if (body && before.replace(/^\uFEFF/, '') && !/[\r\n]$/.test(before) && !/^[\r\n]/.test(body)) {
         body = `${newline}${body}`;
       }
-      if (body && end !== markdown.length && !/[\r\n]$/.test(body)) body += newline;
+      if (body && end !== markdown.length && !/[\r\n]$/.test(body)) {
+        body += existing.match(/(?:\r\n|\r|\n)$/)?.[0] ?? newline;
+      }
       updated = `${before}${body}${markdown.slice(end)}`;
     }
   }

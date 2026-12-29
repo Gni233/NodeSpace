@@ -96,10 +96,43 @@ test('branch creation stays within its pane and rejects read-only or stale sourc
   }
 });
 
+test('tapped endpoints are connected and saved through the owning pane, including the primary pane', () => {
+  const primary = { graph: { nodes: [{ id: 'start' }, { id: 'target' }], edges: [], groups: [] } };
+  const secondary = { graph: structuredClone(primary.graph) };
+  const saved = [];
+  const finishLinkMode = pane => { pane.linkMode = false; pane.linkSrc = null; };
+  const context = {
+    PANE_LEFT: 0, primaryRuntime: primary, finishLinkMode,
+    paneRuntimeGraph: pane => (pane.index === 0 ? primary : pane.runtime).graph,
+    collectPaneSettings: pane => ({ owner: pane.index }),
+    scheduleSaveForRuntime: (runtime, settings) => saved.push({ runtime, settings }),
+    scopedPaneSimulationManager: () => ({ getSim: () => null }),
+    clearEd() {}, draw() {},
+    createChildNodeForPane: () => assert.fail('An existing target must not grow another node'),
+  };
+  context.scopedPaneGraph = context.paneRuntimeGraph;
+  context.scheduleSaveForPane = closure(main, 'scheduleSaveForPane', context);
+  const link = closure(main, 'handleLinkTap', context);
+  for (const [pane, runtime] of [
+    [{ index: 0 }, primary],
+    [{ index: 1, runtime: secondary }, secondary],
+  ]) {
+    Object.assign(pane, { linkMode: true, linkSrc: 'start', undoManager: new UndoManager() });
+    assert.equal(link(20, 30, pane, 'target', true), true);
+    assert.equal(pane.linkMode, false);
+    assert.equal(pane.selEdge, 0);
+    assert.equal(runtime.graph.nodes.length, 2);
+    assert.deepEqual(runtime.graph.edges.map(edge => [edge.source, edge.target]), [['start', 'target']]);
+    assert.equal(pane.undoManager.undo(runtime.graph), true);
+    assert.deepEqual(runtime.graph.edges, []);
+  }
+  assert.deepEqual(saved, [{ runtime: primary, settings: undefined }, { runtime: secondary, settings: { owner: 1 } }]);
+});
+
 function gestureContext() {
   const context = {
-    BRANCH_DRAG_THRESHOLD: 28, downPoint: [100, 100], rightDragSource: 'root', rightDragged: true,
-    isRightButtonDown: false, suppressContextMenu: false, lastBoxUpTime: 0,
+    BRANCH_DRAG_THRESHOLD: 28, downPoint: [100, 100], rightDragSource: 'root', rightDragged: true, rightPointerId: 1,
+    isBoxSelecting: false, boxStart: null, suppressContextMenu: false, lastRightGestureEnd: 0,
     pointerGesture: { pointerId: null },
     canvas: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600 }) },
     getTransform: () => ({ k: 1 }), getNodeExpand: () => 0,
@@ -109,6 +142,8 @@ function gestureContext() {
     sharedState: { rightDragLink: { sourceId: 'root' } },
     branches: [], edges: [], menus: [],
     draw() {}, hideNotePreview() {},
+    restoreGestureViewport: () => { context.ctx.viewport.pause = false; },
+    releaseGestureCapture() {}, cancelPointerGesture() {},
     triggerContextMenu: (...point) => context.menus.push(point),
   };
   context.ctx = {
@@ -117,7 +152,8 @@ function gestureContext() {
     onCreateEdge: (...args) => context.edges.push(args),
   };
   context.canGrowBranchAt = closure(events, 'canGrowBranchAt', context);
-  context.cancelRightDragLink = closure(events, 'cancelRightDragLink', context);
+  context.finishRightGesture = closure(events, 'finishRightGesture', context);
+  context.cancelRightGesture = closure(events, 'cancelRightGesture', context);
   return context;
 }
 const release = () => ({ clientX: 240, clientY: 210, pointerId: 1, shiftKey: true, preventDefault() {}, stopImmediatePropagation() {} });
@@ -148,6 +184,19 @@ test('pointer release grows exactly once even when followed by contextmenu and a
   assert.equal(context.ctx.viewport.pause, false);
 });
 
+test('another pointer cannot release or cancel an active right-button link', () => {
+  const context = gestureContext();
+  const otherPointer = { ...release(), pointerId: 2 };
+  const onUp = closure(events, 'onPointerUp', context);
+  onUp(otherPointer);
+  closure(events, 'onPointerCancel', context)(otherPointer);
+  assert.equal(context.rightPointerId, 1);
+  assert.equal(context.ctx.viewport.pause, true);
+  assert.equal(context.branches.length, 0);
+  onUp(release());
+  assert.deepEqual(context.branches, [['root', 240, 210, true]]);
+});
+
 test('existing targets keep ordinary linking, while Escape and pointer cancellation never grow nodes', () => {
   const linked = gestureContext();
   linked.hitTestNode = () => ({ id: 'target' });
@@ -156,7 +205,7 @@ test('existing targets keep ordinary linking, while Escape and pointer cancellat
   assert.deepEqual(linked.branches, []);
   for (const cancel of ['key', 'pointer']) {
     const context = gestureContext();
-    if (cancel === 'key') closure(events, 'onCancelLinkKey', context)({ ...release(), key: 'Escape' });
+    if (cancel === 'key') closure(events, 'onCancelGestureKey', context)({ ...release(), key: 'Escape' });
     else closure(events, 'onPointerCancel', context)(release());
     closure(events, 'onPointerUp', context)(release());
     assert.deepEqual(context.branches, []);

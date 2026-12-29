@@ -58,7 +58,7 @@ Groups wrap tagged nodes and add colored backgrounds. A group's `label` must mat
 - **color**: Hex format like `#5B8FF9`. If not set, NodeSpace auto-assigns based on headingLevel.
 - **fixed**: Set `true` only when a node must remain at an absolute user-chosen position.
 - In automatic layout, ordinary drag coordinates are temporary view state and are not persisted. Express intent through hierarchy, relationship kinds, heading levels, groups, and tags instead.
-- **collapsed**: Set `true` to hide child nodes (semantic only, no auto-hierarchy).
+- **collapsed**: Set `true` to hide child nodes (semantic only, no auto-hierarchy). Single-node creation defaults to false; batch creation defaults to true for heading levels 3–6, as before. Pass collapsed explicitly for identical intent across both tools. The creation commands validate the advertised field types before any graph write; invalid fields return an MCP error with code INVALID_ARGUMENT and the field path.
 - **note**: Long-form text attached to a node. Useful for context.
 - **hyperlink**: URL that opens when clicked.
 
@@ -120,7 +120,7 @@ read_graph(graph="analysis")  // see existing structure
 - Creating a duplicate edge → returns an error, edges are unique per (source, target) pair.
 - Deleting a node → automatically removes ALL edges connected to that node.
 - Deleting a group → nodes are unaffected, only the visual wrapper is removed.
-- File changes made via MCP are detected by the running NodeSpace app within ~500ms and auto-reload.
+- File changes made via MCP are detected by the running NodeSpace app within ~500ms and auto-reload. MCP undo/redo checks the on-disk revision and refuses if another editor changed or removed the graph. Read the current graph again before editing; the next successful edit starts a fresh history segment. This is optimistic conflict detection, not a shared cross-process file lock.
 
 ## Complete Tool Reference
 

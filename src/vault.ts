@@ -16,6 +16,8 @@ export interface VaultResource {
   kind: VaultResourceKind;
   size: number;
   mtime: number;
+  /** Local filesystem identity, when exposed by the Vault provider. */
+  fileId?: string;
   title?: string;
   /** YAML or first level-one heading retained for link lookup. */
   documentTitle?: string;
@@ -27,6 +29,12 @@ export interface VaultResource {
   excerpt?: string;
   /** Explicit links only. Semantic similarity never writes into this list. */
   links?: ObsidianLinkOccurrence[];
+  /** Provider URL for attachments whose backing store is not a local filesystem path. */
+  mediaUrl?: string;
+}
+
+export function vaultResourceFingerprint({ size, mtime, fileId }: VaultResource) {
+  return { size, mtime, ...(fileId ? { fileId } : {}) };
 }
 
 export interface VaultIndex {
@@ -56,8 +64,15 @@ export interface VaultSourceRef {
   displayLabel?: string;
 }
 
+export interface VaultProjectionNode {
+  id: string | number;
+  sourceRef?: VaultSourceRef;
+  resourceRef?: unknown;
+}
+
 const VAULT_TAB_PREFIX = 'vault:';
 const VAULT_SPACE_TAB_PREFIX = 'vault-space:';
+const MARKDOWN_DOCUMENT_ANCHOR = 'document';
 const SHORT_DOCUMENT_CHARS = 1600;
 const SHORT_DOCUMENT_HEADINGS = 3;
 const MAX_SECTION_NODES = 180;
@@ -65,6 +80,41 @@ const SEMANTIC_EXCERPT_CHARS = 1800;
 
 export function normalizeVaultPath(value: string): string {
   return String(value || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+/g, '/');
+}
+
+/** Keep the selected original section when rebuilding a verified moved note. */
+export function findRelocatedVaultNode<T extends VaultProjectionNode>(
+  previous: VaultProjectionNode | null | undefined,
+  nodes: readonly T[],
+  previousPath: string,
+  nextPath: string,
+): T | null {
+  if (!previous) return null;
+  const sameId = nodes.filter(node => node.id === previous.id);
+  if (sameId.length) return sameId.length === 1 ? sameId[0] : null;
+
+  const source = previous.sourceRef;
+  const from = normalizeVaultPath(previousPath);
+  const to = normalizeVaultPath(nextPath);
+  if (!from || !to || previous.resourceRef || source?.kind !== 'markdown' || normalizeVaultPath(source.path) !== from) return null;
+  const local = nodes.filter(node => !node.resourceRef && node.sourceRef?.kind === 'markdown'
+    && normalizeVaultPath(node.sourceRef.path) === to);
+  let matches: T[];
+  if (source.block) {
+    matches = local.filter(node => node.sourceRef?.block === source.block);
+  } else if (source.headingPath) {
+    matches = local.filter(node => !node.sourceRef?.block && node.sourceRef?.headingPath === source.headingPath);
+    if (matches.length > 1 && Number.isInteger(source.line)) {
+      matches = matches.filter(node => node.sourceRef?.line === source.line);
+    }
+  } else {
+    if (source.heading || source.line !== 1) return null;
+    matches = local.filter(node => node.sourceRef?.line === 1 && !node.sourceRef.block
+      && !node.sourceRef.heading && !node.sourceRef.headingPath);
+  }
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  return nodes.some(node => node !== match && node.id === match.id) ? null : match;
 }
 
 export function vaultTabId(relativePath: string): string {
@@ -120,6 +170,13 @@ function stableId(path: string, suffix: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return `vault_${(hash >>> 0).toString(36)}`;
+}
+
+export function isVaultMarkdownDocumentRoot(node: VaultProjectionNode | undefined, path: string): boolean {
+  const source = node?.sourceRef;
+  return source?.kind === 'markdown' && source.line === 1 && !source.heading && !source.headingPath && !source.block
+    && normalizeVaultPath(source.path) === normalizeVaultPath(path)
+    && node?.id === stableId(path, MARKDOWN_DOCUMENT_ANCHOR);
 }
 
 export function vaultGraphFileName(index: VaultIndex, relativePath: string): string | null {
@@ -233,7 +290,7 @@ export function vaultFolderToGraph(index: VaultIndex, folderPath = '', absoluteR
     };
     if (child.kind === 'image' || child.kind === 'audio' || child.kind === 'video' || child.kind === 'pdf') {
       node.mediaType = child.kind;
-      node.mediaUrl = joinVaultPath(absoluteRootPath, child.path);
+      node.mediaUrl = child.resource?.mediaUrl || joinVaultPath(absoluteRootPath, child.path);
     }
     return node;
   });
@@ -383,9 +440,37 @@ export function parseMarkdownSections(markdown: string): MarkdownSection[] {
   return sections;
 }
 
+const markdownHeadingKey = (value: string) => value.trim().toLocaleLowerCase('zh-CN');
+const markdownHeadingPathKey = (value: string) => markdownHeadingKey(value).replace(/[ \t]*#[ \t]*/g, '#');
+
+/** Resolve a projected path or an Obsidian heading fragment against the source outline. */
+export function findMarkdownSection(
+  sections: readonly MarkdownSection[],
+  reference: Pick<VaultSourceRef, 'heading' | 'headingPath' | 'line'>,
+): MarkdownSection | undefined {
+  const choose = (matches: MarkdownSection[]) => matches.find(section => section.line === reference.line) ?? matches[0];
+  if (reference.headingPath?.trim()) {
+    const wanted = markdownHeadingPathKey(reference.headingPath);
+    return choose(sections.filter(section => markdownHeadingPathKey(section.headingPath) === wanted));
+  }
+  const heading = markdownHeadingKey(reference.heading ?? '');
+  if (!heading) return;
+  if (heading.includes('#')) {
+    const wanted = markdownHeadingPathKey(heading);
+    const paths = sections.map(section => ({ section, path: markdownHeadingPathKey(section.headingPath) }));
+    const matches = paths.filter(({ path }) => path === wanted);
+    const matchedPath = choose((matches.length ? matches : paths.filter(({ path }) => path.endsWith(`#${wanted}`)))
+      .map(({ section }) => section));
+    if (matchedPath) return matchedPath;
+  }
+  const byTitle = (title: string) => choose(sections.filter(section => markdownHeadingKey(section.title) === title));
+  return byTitle(heading) ?? (heading.startsWith('#') ? byTitle(heading.replace(/^#+\s*/, '')) : undefined);
+}
+
 function sourceNode(path: string, label: string, markdown: string, source: VaultSourceRef, headingLevel: number, order: number) {
+  const anchor = source.block ? `block\u0000${source.block}` : source.heading ? `${source.heading}\u0000${source.line}` : MARKDOWN_DOCUMENT_ANCHOR;
   return {
-    id: stableId(path, source.heading ? `${source.heading}\u0000${source.line}` : 'document'),
+    id: stableId(path, anchor),
     label,
     headingLevel: Math.max(1, Math.min(6, headingLevel)),
     tags: extractTags(markdown),
@@ -408,7 +493,7 @@ function sameVaultPath(left: string, right: string): boolean {
 }
 
 function sourceAnchorForOccurrence(graph: GraphData, path: string, occurrence: Pick<ObsidianLinkOccurrence, 'line' | 'sourceHeading'>): any {
-  const candidates = graph.nodes.filter((node: any) => node.sourceRef && sameVaultPath(node.sourceRef.path, path));
+  const candidates = graph.nodes.filter((node: any) => node.sourceRef && !node.sourceRef.block && sameVaultPath(node.sourceRef.path, path));
   const wantedHeading = occurrence.sourceHeading?.trim().toLocaleLowerCase('zh-CN');
   if (wantedHeading) {
     const exact = candidates.filter((node: any) => String(node.sourceRef?.heading || '').trim().toLocaleLowerCase('zh-CN') === wantedHeading);
@@ -423,27 +508,15 @@ function sourceAnchorForOccurrence(graph: GraphData, path: string, occurrence: P
     || graph.nodes[0];
 }
 
-function targetAnchorForOccurrence(graph: GraphData, path: string, occurrence: Pick<ObsidianLinkOccurrence, 'heading' | 'block'>): any {
+function targetAnchorForOccurrence(graph: GraphData, path: string, occurrence: Pick<ObsidianLinkOccurrence, 'block'>, section?: MarkdownSection): any {
   if (occurrence.block) {
     const block = graph.nodes.find((node: any) => node.sourceRef?.block === occurrence.block && sameVaultPath(node.sourceRef?.path, path));
     if (block) return block;
   }
-  if (occurrence.heading) {
-    const wantedPath = occurrence.heading.split('#').filter(Boolean).map(value => value.trim()).join('#').toLocaleLowerCase('zh-CN');
-    const wanted = wantedPath.split('#').pop();
-    const heading = graph.nodes.find((node: any) =>
-      wanted && sameVaultPath(node.sourceRef?.path, path)
-      && (String(node.sourceRef?.headingPath || '').trim().toLocaleLowerCase('zh-CN') === wantedPath
-        || String(node.sourceRef?.headingPath || '').trim().toLocaleLowerCase('zh-CN').endsWith(`#${wantedPath}`)));
+  if (section) {
+    const heading = graph.nodes.find((node: any) => node.sourceRef?.heading
+      && node.sourceRef.line === section.line && sameVaultPath(node.sourceRef.path, path));
     if (heading) return heading;
-    const titledHeading = graph.nodes.find((node: any) =>
-      wanted && sameVaultPath(node.sourceRef?.path, path)
-      && String(node.sourceRef?.heading || '').trim().toLocaleLowerCase('zh-CN') === wanted);
-    if (titledHeading) return titledHeading;
-    const documentRoot = graph.nodes.find((node: any) =>
-      wanted && node.sourceRef && sameVaultPath(node.sourceRef.path, path)
-      && !node.sourceRef.heading && String(node.label || '').trim().toLocaleLowerCase('zh-CN') === wanted);
-    if (documentRoot) return documentRoot;
   }
   return graph.nodes.find((node: any) => node.sourceRef && sameVaultPath(node.sourceRef.path, path) && !node.sourceRef.heading && !node.sourceRef.block)
     || graph.nodes[0];
@@ -478,7 +551,7 @@ function resourceReferenceNode(
       ...(reference.block ? { block: reference.block } : {}),
       ...(Number.isFinite(reference.line) ? { line: reference.line } : {}),
       displayLabel: canonicalLabel,
-      fingerprint: { size: resource.size, mtime: resource.mtime },
+      fingerprint: vaultResourceFingerprint(resource),
     },
     _resourceReferenceStatus: 'ok',
     _resourceReferencePreview: resource.excerpt?.trim() || (resource.kind === 'markdown' ? '笔记内容为空或尚未生成摘要' : `${resource.kind} · 双击预览`),
@@ -487,7 +560,7 @@ function resourceReferenceNode(
   };
   if (resource.kind === 'image' || resource.kind === 'audio' || resource.kind === 'video' || resource.kind === 'pdf') {
     node.mediaType = resource.kind;
-    node.mediaUrl = joinVaultPath(absoluteRootPath, resource.path);
+    node.mediaUrl = resource.mediaUrl || joinVaultPath(absoluteRootPath, resource.path);
   }
   return node;
 }
@@ -553,6 +626,7 @@ function projectObsidianLinks(
   graph: GraphData,
   path: string,
   markdown: string,
+  sections: readonly MarkdownSection[],
   resource?: VaultResource,
   index?: VaultIndex,
   absoluteRootPath = index?.rootPath || '',
@@ -560,39 +634,46 @@ function projectObsidianLinks(
   const occurrences = extractObsidianLinks(markdown);
   const backlinks = index ? obsidianBacklinksForPath(index, path) : [];
   const linkedBlockIds = new Set<string>();
-  const linkedHeadings = new Set<string>();
+  const linkedSourceTitles = new Set<string>();
+  const linkedHeadingAddresses = new Set<string>();
   if (index) {
     for (const occurrence of occurrences) {
-      if (occurrence.sourceHeading) linkedHeadings.add(occurrence.sourceHeading.trim().toLocaleLowerCase('zh-CN'));
+      if (occurrence.sourceHeading) linkedSourceTitles.add(markdownHeadingKey(occurrence.sourceHeading));
       const resolution = resolveObsidianLink(index, path, occurrence);
       if (resolution.status === 'resolved' && resolution.resource && sameVaultPath(resolution.resource.path, path)) {
         if (occurrence.block) linkedBlockIds.add(occurrence.block);
-        if (occurrence.heading) linkedHeadings.add(occurrence.heading.split('#').filter(Boolean).pop()!.trim().toLocaleLowerCase('zh-CN'));
+        if (occurrence.heading) linkedHeadingAddresses.add(occurrence.heading);
       }
     }
     for (const backlink of backlinks) {
       if (backlink.occurrence.block) linkedBlockIds.add(backlink.occurrence.block);
-      if (backlink.occurrence.heading) linkedHeadings.add(backlink.occurrence.heading.split('#').filter(Boolean).pop()!.trim().toLocaleLowerCase('zh-CN'));
+      if (backlink.occurrence.heading) linkedHeadingAddresses.add(backlink.occurrence.heading);
     }
   }
+  const addressedSections = new Map([...linkedHeadingAddresses].map(heading => [heading, findMarkdownSection(sections, { heading })]));
+  const addressedLines = new Set([...addressedSections.values()].map(section => section?.line));
   const edgeKeys = new Set(graph.edges.map((edge: any) => `${String(edge.source)}\u0000${String(edge.target)}\u0000${String(edge.kind || '')}`));
   const root = graph.nodes.find((node: any) => node.sourceRef && sameVaultPath(node.sourceRef.path, path) && !node.sourceRef.heading && !node.sourceRef.block)
     || graph.nodes[0];
-  const projectedHeadings = new Set(graph.nodes
-    .filter((node: any) => node.sourceRef?.heading && sameVaultPath(node.sourceRef.path, path))
-    .map((node: any) => String(node.sourceRef.heading).trim().toLocaleLowerCase('zh-CN')));
-  for (const section of parseMarkdownSections(markdown)) {
-    const key = section.title.trim().toLocaleLowerCase('zh-CN');
-    if (!linkedHeadings.has(key) || projectedHeadings.has(key) || key === String(root?.label || '').trim().toLocaleLowerCase('zh-CN')) continue;
+  const headingNodes = graph.nodes.filter((node: any) => node.sourceRef?.heading && sameVaultPath(node.sourceRef.path, path));
+  const projectedLines = new Set(headingNodes.map(node => node.sourceRef.line));
+  const projectedTitles = new Set(headingNodes.map(node => markdownHeadingKey(node.sourceRef.heading)));
+  const rootTitle = markdownHeadingKey(String(root?.label || ''));
+  for (const section of sections) {
+    if (projectedLines.has(section.line)) continue;
+    const title = markdownHeadingKey(section.title);
+    const addressesSection = addressedLines.has(section.line) && (section !== sections[0] || title !== rootTitle);
+    const sourcesLink = linkedSourceTitles.has(title) && !projectedTitles.has(title) && title !== rootTitle;
+    if (!addressesSection && !sourcesLink) continue;
     const node = sourceNode(path, section.title, section.markdown, {
       path, kind: 'markdown', heading: section.title, headingPath: section.headingPath, line: section.line, displayLabel: section.title,
     }, Math.min(6, section.level + 1), graph.nodes.length);
     graph.nodes.push(node);
-    projectedHeadings.add(key);
+    projectedTitles.add(title);
     graph.edges.push({ source: root.id, target: node.id, kind: 'hierarchy', relationType: 'contains', label: '链接小节', arrow: true, lineStyle: 'solid' });
   }
   for (const block of extractObsidianBlocks(markdown)) {
-    if (!linkedBlockIds.has(block.id)) continue;
+    if (!linkedBlockIds.delete(block.id)) continue;
     const parent = sourceAnchorForOccurrence(graph, path, { line: block.line, sourceHeading: block.sourceHeading });
     const compact = Array.from(block.text || `引用块 ${block.id}`);
     const label = compact.length > 30 ? `${compact.slice(0, 29).join('').trimEnd()}…` : compact.join('');
@@ -605,16 +686,7 @@ function projectObsidianLinks(
     }, 5, graph.nodes.length);
     node.tags = ['引用块'];
     graph.nodes.push(node);
-    addObsidianEdge(graph, edgeKeys, parent, node, {
-      raw: '', syntax: 'wikilink', disposition: 'link', target: '', line: block.line,
-    }, 'outgoing');
-    const edge = graph.edges[graph.edges.length - 1];
-    if (edge?.target === node.id) {
-      edge.kind = 'hierarchy';
-      edge.relationType = 'contains';
-      edge.label = '引用块';
-      delete edge._obsidianLink;
-    }
+    graph.edges.push({ source: parent.id, target: node.id, kind: 'hierarchy', relationType: 'contains', label: '引用块', arrow: true, lineStyle: 'solid' });
   }
 
   const cardByKey = new Map<string, any>();
@@ -651,7 +723,7 @@ function projectObsidianLinks(
       if (resolution.status === 'search' || resolution.status === 'external') continue;
       if (resolution.status === 'resolved' && resolution.resource) {
         if (sameVaultPath(resolution.resource.path, path)) {
-          addObsidianEdge(graph, edgeKeys, source, targetAnchorForOccurrence(graph, path, occurrence), occurrence, 'outgoing');
+          addObsidianEdge(graph, edgeKeys, source, targetAnchorForOccurrence(graph, path, occurrence, addressedSections.get(occurrence.heading ?? '')), occurrence, 'outgoing');
           continue;
         }
         const role = occurrence.disposition === 'embed' ? 'embed' : 'outgoing';
@@ -685,7 +757,7 @@ function projectObsidianLinks(
 
     for (const backlink of backlinks) {
       if (backlinkCards >= MAX_OBSIDIAN_BACKLINK_CARDS) { omitted += 1; continue; }
-      const targetAnchor = targetAnchorForOccurrence(graph, path, backlink.occurrence);
+      const targetAnchor = targetAnchorForOccurrence(graph, path, backlink.occurrence, addressedSections.get(backlink.occurrence.heading ?? ''));
       const source = ensureResolvedCard(
         backlink.source as VaultResource,
         { heading: backlink.occurrence.sourceHeading },
@@ -741,7 +813,7 @@ export function markdownToGraph(
       edges: [],
       groups: [],
       settings: { layoutMode: 'auto', semanticCardDensity: 'full', sourceMode: 'vault-readonly' } as any,
-    }, path, markdown, resource, index, absoluteRootPath);
+    }, path, markdown, sections, resource, index, absoluteRootPath);
   }
 
   const visibleSections = sections.slice(0, MAX_SECTION_NODES);
@@ -796,7 +868,7 @@ export function markdownToGraph(
       semanticCardDensity: nodes.length <= 36 ? 'full' : 'mixed',
       sourceMode: 'vault-readonly',
     } as any,
-  }, path, markdown, resource, index, absoluteRootPath);
+  }, path, markdown, sections, resource, index, absoluteRootPath);
 }
 
 export function attachmentToGraph(relativePath: string, absolutePath: string, kind: Exclude<VaultResourceKind, 'markdown' | 'graph'>): GraphData {

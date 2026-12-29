@@ -33,6 +33,8 @@ export function bindContextMenuTrigger(trigger: HTMLElement, show: (x: number, y
 
   if (!touch) return;
   trigger.addEventListener('pointerdown', event => {
+    // A fresh gesture ends release suppression even when a nested trigger owns the hold.
+    suppressClick = false;
     if (event.pointerType === 'touch') {
       if (claimedTouches.has(event)) return;
       // Let the nearest trigger own the hold while the viewport still handles panning.
@@ -40,7 +42,6 @@ export function bindContextMenuTrigger(trigger: HTMLElement, show: (x: number, y
       cancelTouchHold?.();
     }
     clearPress();
-    suppressClick = false;
     if (event.pointerType !== 'touch' || !event.isPrimary) return;
     const { pointerId, clientX, clientY } = event;
     const timer = setTimeout(() => {
@@ -58,6 +59,10 @@ export function bindContextMenuTrigger(trigger: HTMLElement, show: (x: number, y
   trigger.addEventListener('pointerup', finishPress);
   trigger.addEventListener('pointercancel', finishPress);
   trigger.addEventListener('lostpointercapture', finishPress);
+  trigger.addEventListener('touchend', event => {
+    // The compatibility click can be retargeted to the wheel now under the finger.
+    if (suppressClick && event.cancelable) event.preventDefault();
+  }, { passive: false });
   trigger.addEventListener('click', event => {
     if (!suppressClick || event.detail === 0) return;
     suppressClick = false;

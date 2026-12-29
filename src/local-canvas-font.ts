@@ -19,3 +19,4 @@ if (face) {
 
 export const HUAWEN_CANVAS_FONT = `"${family}", serif`;
 export const hasHuawenCanvasFont = () => face !== null && face.status !== 'error';
+export const huawenCanvasFontAsset = () => hasHuawenCanvasFont() && url ? { family, url } : undefined;

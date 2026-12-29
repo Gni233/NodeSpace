@@ -39,6 +39,7 @@ function fixture() {
     applyUIToFocusedPane: theme => calls.push(['ui', theme]),
     document: { documentElement: { style: { setProperty: (...args) => calls.push(['css', ...args]) } } },
     setNodeFontFamily: font => calls.push(['font', font]),
+    refreshSemanticFormulaTypography: pane => calls.push(['formula typography', pane.index]),
     normalizeLayoutMode: value => value === 'radial-legacy' ? 'radial' : value,
     renderModeBar: () => calls.push(['mode']),
   };
@@ -86,6 +87,7 @@ test('applying a preset changes only its owning pane and dispatches appearance t
   assert.deepEqual(owner.graph, before[3].graph);
   assert.ok(calls.some(call => call[0] === 'canvas' && call[1] === 3 && call[2] === 'paper-light'));
   assert.ok(calls.some(call => call[0] === 'font' && call[1] === 'User Serif'));
+  assert.deepEqual(calls.filter(call => call[0] === 'formula typography'), [['formula typography', 3]]);
   assert.ok(calls.some(call => call[0] === 'opacity' && call[1] === .85));
   assert.equal(calls.filter(call => call[0] === 'mode').length, 1);
 });
@@ -103,6 +105,7 @@ test('standalone split opens the focused graph and saves the rightmost pane befo
   const actions = [];
   const state = {
     splitPending: false, splitActive: false, extraPanes: panes, splitDetails: { open: true },
+    markdownReferenceVisit: undefined,
     draft: true, save: true, blockForTextDraft: () => state.draft,
     paneLoadedTab: pane => pane.file, focusedPaneState: () => ({ file: 'current.json' }),
     syncSplitControls() {}, syncSpaceNavigation() {}, persistTabs() {},

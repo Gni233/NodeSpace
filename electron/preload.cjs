@@ -40,6 +40,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onMaximizeChange: (fn) => {
     ipcRenderer.on('window-maximize-change', (_, maximized) => fn(maximized));
   },
+  onDesktopWallRequest: (fn) => {
+    ipcRenderer.on('desktop-wall-request', (_, request) => fn(request));
+    ipcRenderer.send('desktop-wall-ready');
+  },
+  submitDesktopWallpaper: (id, image) => ipcRenderer.invoke('desktop-wall-frame', id, image),
 
   // 应用配置
   configRead: () => ipcRenderer.invoke('config-read'),
@@ -50,15 +55,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 外部文件变更通知（MCP Server 等外部工具修改了图文件）
   onExternalFileChange: (fn) => {
-    ipcRenderer.on('file-external-change', (_, graphName) => fn(graphName));
+    ipcRenderer.on('file-external-change', (_, graphName, scope) => fn(graphName, scope));
   },
   onVaultFileChange: (fn) => {
-    ipcRenderer.on('vault-file-change', (_, relativePath) => fn(relativePath));
+    ipcRenderer.on('vault-file-change', (_, relativePath, scope) => fn(relativePath, scope));
   },
-
-  // 通知主进程：app 自身即将读写文件（用于文件监听自免触发）
-  beginWrite: () => ipcRenderer.invoke('fs-begin-write'),
-  endWrite: () => ipcRenderer.invoke('fs-end-write'),
 
   // 注册用户选择的存储目录到主进程的安全白名单
   addAllowedDir: (dirPath) => ipcRenderer.invoke('fs-add-allowed-dir', dirPath),

@@ -107,10 +107,15 @@ function validateFileName(name: string): boolean {
 }
 
 async function openGraphFile(parts: string[], root: FileSystemDirectoryHandle): Promise<File> {
-  let parent = root;
-  for (const directory of parts.slice(0, -1)) parent = await parent.getDirectoryHandle(directory);
+  const parent = await graphParentDirectory(parts, root);
   const handle = await parent.getFileHandle(parts[parts.length - 1]);
   return handle.getFile();
+}
+
+async function graphParentDirectory(parts: string[], root: FileSystemDirectoryHandle, create = false) {
+  let parent = root;
+  for (const directory of parts.slice(0, -1)) parent = await parent.getDirectoryHandle(directory, { create });
+  return parent;
 }
 
 /** 读取 JSON 文件（支持路径如 subdir/file.json） */
@@ -185,30 +190,94 @@ export async function deleteFile(filePath: string, dh?: FileSystemDirectoryHandl
 
 /** 重命名文件（支持路径） */
 export async function renameFile(oldPath: string, newName: string, dh?: FileSystemDirectoryHandle): Promise<boolean> {
-  const h = dh || dirHandle;
-  if (!h) return false;
-  try {
-    const data = await readGraphFile(oldPath, h);
-    if (!data) return false;
-    const normalizedName = newName.endsWith('.json') ? newName : newName + '.json';
-    const newPath = replacePathName(oldPath, normalizedName);
-    const parts = newPath.split('/');
-    const wrote = await writeGraphFile(newPath, data, h);
-    if (!wrote) return false;
-    // 删除旧文件
-    let current = h;
-    for (let i = 0; i < parts.length - 1; i++) {
-      current = await current.getDirectoryHandle(parts[i]) as any;
-    }
-    await current.removeEntry(oldPath.split('/').pop()!);
-    return true;
-  } catch {
-    return false;
-  }
+  const root = dh || dirHandle;
+  if (!root) return false;
+  const result = await renameGraphFile(oldPath, newName, root);
+  return result.ok && result.value;
 }
 
 // ---- FileAdapter 工厂 ----
-import { FileAdapter, Result, isRelativeFilePath, joinPath, ok, err, replacePathName } from './file-adapter';
+import { FileAdapter, Result, isRelativeFilePath, joinPath, ok, err, replacePathName, withGraphWriteLocks } from './file-adapter';
+
+async function findGraphFile(parent: FileSystemDirectoryHandle, name: string) {
+  try { return await parent.getFileHandle(name); }
+  catch (error) {
+    if (error instanceof Error && error.name === 'NotFoundError') return null;
+    throw error;
+  }
+}
+
+async function matchesGraphFile(parent: FileSystemDirectoryHandle, handle: FileSystemFileHandle, content: Uint8Array) {
+  const current = await findGraphFile(parent, handle.name);
+  if (!current || !await current.isSameEntry(handle)) return false;
+  const file = await current.getFile();
+  if (file.size !== content.byteLength) return false;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return bytes.every((byte, index) => byte === content[index]);
+}
+
+const transferErrorMessage = (error: unknown): string => error instanceof Error ? error.message : '无法移动文件';
+
+function renameGraphFile(oldPath: string, newName: string, root: FileSystemDirectoryHandle) {
+  if (!validateFileName(newName)) return Promise.resolve(err('Invalid file path'));
+  const normalized = newName.endsWith('.json') ? newName : newName + '.json';
+  return transferGraphFile(oldPath, replacePathName(oldPath, normalized), root);
+}
+
+async function transferGraphFile(from: string, to: string, root: FileSystemDirectoryHandle): Promise<Result<boolean>> {
+  const sourceParts = from.split('/'), targetParts = to.split('/');
+  if (!isRelativeFilePath(from) || !isRelativeFilePath(to) || ![...sourceParts, ...targetParts].every(validateFileName)) {
+    return err('Invalid file path');
+  }
+  const sourceName = sourceParts[sourceParts.length - 1], targetName = targetParts[targetParts.length - 1];
+  try {
+    return await withGraphWriteLocks([from, to], async () => {
+      const sourceDir = await graphParentDirectory(sourceParts, root);
+      const source = await findGraphFile(sourceDir, sourceName);
+      if (!source) return err('Source not found');
+      if (from === to) return ok(true);
+      const targetDir = await graphParentDirectory(targetParts, root, true);
+      if (await findGraphFile(targetDir, targetName)) return err('Destination already exists');
+      const content = new Uint8Array(await (await source.getFile()).arrayBuffer());
+      const target = await targetDir.getFileHandle(targetName, { create: true });
+
+      let committed = false;
+      try {
+        if ((await target.getFile()).size !== 0) return err('Destination already exists');
+        const writable = await target.createWritable();
+        try {
+          await writable.write(content);
+          await writable.close();
+          committed = true;
+        } catch (error) {
+          await writable.abort().catch(() => {});
+          throw error;
+        }
+        // Another app can still edit these files while a browser is copying.
+        if (!await matchesGraphFile(targetDir, target, content) || !await matchesGraphFile(sourceDir, source, content)) {
+          throw new Error('文件在移动期间已变化');
+        }
+        await sourceDir.removeEntry(sourceName);
+        return ok(true);
+      } catch (error) {
+        const detail = transferErrorMessage(error);
+        try {
+          if (!await findGraphFile(targetDir, targetName)) return err(detail);
+          const expected = committed ? content : new Uint8Array();
+          if (!await matchesGraphFile(sourceDir, source, content) || !await matchesGraphFile(targetDir, target, expected)) {
+            throw new Error('文件已变化，保留目标文件');
+          }
+          await targetDir.removeEntry(targetName);
+        } catch (cleanupError) {
+          return err(`${detail}（无法撤销目标文件：${transferErrorMessage(cleanupError)}）`);
+        }
+        return err(detail);
+      }
+    });
+  } catch (error) {
+    return err(transferErrorMessage(error));
+  }
+}
 
 export function createFSAAdapter(getDH: () => FileSystemDirectoryHandle | null): FileAdapter {
   const buildCopyName = async (baseName: string, dh: FileSystemDirectoryHandle): Promise<string> => {
@@ -269,8 +338,7 @@ export function createFSAAdapter(getDH: () => FileSystemDirectoryHandle | null):
     async renameFile(oldPath, newName) {
       const dh = getDH();
       if (!dh) return err('No directory handle');
-      try { return ok(await renameFile(oldPath, newName, dh)); }
-      catch (e: any) { return err(e.message); }
+      return renameGraphFile(oldPath, newName, dh);
     },
     async copyFile(path) {
       const dh = getDH();
@@ -285,15 +353,7 @@ export function createFSAAdapter(getDH: () => FileSystemDirectoryHandle | null):
     async moveFile(srcPath, dstDir) {
       const dh = getDH();
       if (!dh) return err('No directory handle');
-      try {
-        const data = await readGraphFile(srcPath, dh);
-        if (!data) return err('Source not found');
-        const name = srcPath.split('/').pop()!;
-        const wrote = await writeGraphFile(joinPath(dstDir, name), data, dh);
-        if (!wrote) return err('Move write failed');
-        await deleteFile(srcPath, dh);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      return transferGraphFile(srcPath, joinPath(dstDir, srcPath.split('/').pop()!), dh);
     },
     async createDirectory(dirPath) {
       const dh = getDH();

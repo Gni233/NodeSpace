@@ -129,7 +129,7 @@ test('UI safety paths use callbacks and read-only checks before mutation or fill
   const setup = visit(file, node => ts.isFunctionDeclaration(node) && node.name?.text === 'setupCanvasEvents');
   assert.ok(setup?.body);
   const body = setup.body.getText(file);
-  assert.match(body, /if \(ctx\.isReadOnlyEdge\?\.\(index\)\) ctx\.onReadOnlySelection\?\.\('edge'\);\s*else ctx\.fillEdge\?\.\(index\)/);
+  assert.match(body, /const readOnly = ctx\.isReadOnlyEdge\?\.\(index\);\s*if \(readOnly\) ctx\.onReadOnlySelection\?\.\('edge'\);\s*else ctx\.fillEdge\?\.\(index\)/);
   assert.match(body, /ctx\.deleteNodes\?\.\(\[\.\.\.ids\]\)/);
   assert.match(body, /graph\.edges\.flatMap\(\(edge, index\) => selectedEdges\.has\(edge\) \? \[index\] : \[\]\)/);
   assert.match(body, /if \(indices\.length !== selectedEdges\.size\) return;\s*void Promise\.resolve\(ctx\.deleteEdges\?\.\(indices\)\)/);

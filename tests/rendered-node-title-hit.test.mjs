@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { nodeRadiusModuleUrl } from './helpers/node-radius-module.mjs';
 
 const ts = createRequire(import.meta.url)('typescript');
-const output = ts.transpileModule(await readFile(new URL('../src/node-title-hit.ts', import.meta.url), 'utf8'), {
+const source = await readFile(new URL('../src/node-title-hit.ts', import.meta.url), 'utf8');
+const output = ts.transpileModule(source.replace("'./node-radius'", `'${nodeRadiusModuleUrl}'`), {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const { renderedNodeTitleHitBounds: bounds } = await import(`data:text/javascript;base64,${Buffer.from(output).toString('base64')}`);
+const { NODE_TITLE_VISIBLE_ALPHA } = await import(nodeRadiusModuleUrl);
 const { Container, Graphics } = createRequire(import.meta.url)('pixi.js');
 
 function fixture(rectangle = { x: 100, y: 60, width: 80, height: 24 }) {
@@ -31,7 +34,7 @@ test('actual rendered title bounds use the owning viewport and effective ancesto
 test('hidden, detached, fading, dying and destroyed titles stay noninteractive without measuring', () => {
   for (const invalidate of [
     f => { f.label.visible = false; }, f => { f.label.text = ' '; },
-    f => { f.label.destroyed = true; }, f => { f.container.destroyed = true; },
+    f => { f.label.destroyed = true; }, f => { f.container.destroyed = true; }, f => { f.container.culled = true; },
     f => { f.container.renderable = false; }, f => { f.viewport.visible = false; },
     f => { f.container.alpha = .01; }, f => { f.label.parent = null; },
     f => { f.container.parent = null; }, f => { f.sprite._dyingAnim = true; },
@@ -41,6 +44,16 @@ test('hidden, detached, fading, dying and destroyed titles stay noninteractive w
     assert.equal(f.queries(), 0);
   }
   assert.equal(bounds(undefined, {}), null);
+});
+
+test('a fading but painted title remains interactive until its effective opacity reaches the visibility cutoff', () => {
+  const f = fixture();
+  f.label.alpha = .2;
+  const fading = bounds(f.sprite, f.viewport);
+  assert.ok(fading);
+  assert.equal(fading.alpha, .2 * .5 * .8);
+  f.label.alpha = NODE_TITLE_VISIBLE_ALPHA;
+  assert.equal(bounds(f.sprite, f.viewport), null);
 });
 
 test('microscopic growth frames and invalid geometry never leave a title hit target', () => {
@@ -95,6 +108,20 @@ test('live Pixi title geometry matches global projection without global measurem
     assert.equal(f.query(expected.left - 1, expected.top), null, 'a distant title is rejected before allocating its result');
     assert.equal(f.globalQueries(), 0);
     f.viewport.toWorld = inverse;
+  } finally { f.stage.destroy({ children: true }); }
+});
+
+test('the measured formula keeps its own hit bounds and disappears as an input target during editing', () => {
+  const f = renderedFixture();
+  try {
+    const expected = f.oracle();
+    const sprite = { container: f.container, label: f.label, formulaTitleBounds: { x: -40, y: 0, width: 120, height: 15 } };
+    f.label.renderable = false;
+    const formula = bounds(sprite, f.viewport, expected.right + 2, expected.top + 2);
+    assert.ok(formula && formula.right > expected.right);
+    sprite.titleEditing = true;
+    assert.equal(bounds(sprite, f.viewport), null);
+    sameRectangle(bounds(sprite, f.viewport, undefined, undefined, true), formula);
   } finally { f.stage.destroy({ children: true }); }
 });
 

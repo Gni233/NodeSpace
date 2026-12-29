@@ -189,6 +189,7 @@ function appFixture(index = 0, offsetX = 0, offsetY = 0, reduced = false) {
   const element = box => ({ getBoundingClientRect: () => domRect(move(box, { x: offsetX, y: offsetY })) });
   const canvas = element(rect(0, 0, 408, 812));
   const panel = element(rect(42, 430, 358, 302));
+  panel.offsetHeight = 22;
   const graph = { nodes: [{ id: 'a', x: 10, y: 20 }, { id: 'b', x: 100, y: 20 }], edges: [{ source: { id: 'a' }, target: 'b' }], groups: [], settings: { sourceMode: 'vault-readonly' } };
   const pane = { index, selNode: null, selEdge: 2, activeMode: 'auto' };
   const context = {
@@ -205,7 +206,7 @@ function appFixture(index = 0, offsetX = 0, offsetY = 0, reduced = false) {
     draw() {},
   };
   const reveal = new Function('context', `with (context) { ${compile(declaration.getText(mainSource))}\nreturn revealEditedSelection; }`)(context);
-  return { reveal: () => reveal(panel), graph, calls, context, pane, viewport, sprites };
+  return { reveal: anchor => reveal(panel, anchor), graph, calls, context, pane, viewport, sprites };
 }
 
 test('the app reveals original relationship endpoints in every focused pane without changing scale or source data', () => {
@@ -238,6 +239,39 @@ test('reveal respects motion preferences, hidden nodes and modes with their own 
     f.reveal();
     assert.deepEqual(f.calls, [], mode);
   }
+});
+
+test('focusing a toolbar field lets its keyboard resize leave the selected node camera still', () => {
+  const f = appFixture();
+  f.context.document.activeElement = {
+    closest: selector => selector === '.fg-editor-tools .fg-toolbar-popover' ? {} : null,
+  };
+  f.reveal();
+  assert.deepEqual(f.calls, []);
+  f.context.document.activeElement = null;
+  f.reveal();
+  assert.equal(f.calls.length, 1);
+});
+
+test('an inline title and its node clear the keyboard without steering around the hidden dock', () => {
+  const f = appFixture();
+  f.pane.selNode = 'b';
+  f.pane.selEdge = null;
+  const sprite = f.sprites.get('b');
+  sprite.circle = sprite.container;
+  f.context.window.visualViewport = { width: 408, height: 320, offsetLeft: 0, offsetTop: 0 };
+  f.context.document.querySelector = () => ({
+    getBoundingClientRect: () => ({ left: 55, top: 260, right: 390, bottom: 318 }),
+  });
+  f.reveal({ y: 493 });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].position.x, 20);
+  assert.equal(f.calls[0].position.y, 30 + 211 / .7);
+
+  f.calls.length = 0;
+  f.context.window.visualViewport.height = 610;
+  f.reveal({ y: 493 });
+  assert.deepEqual(f.calls, []);
 });
 
 test('canceling an inspector movement never interrupts a newer fit or navigation animation', () => {

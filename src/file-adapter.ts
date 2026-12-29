@@ -29,6 +29,7 @@ export type Result<T> =
   | { ok: false; error: string };
 
 export type CreateFileOutcome = 'created' | 'exists';
+export type ConditionalFileWrite = true | { conflict: string | null };
 
 export function ok<T>(value: T): Result<T> {
   return { ok: true, value };
@@ -66,6 +67,9 @@ export interface FileAdapter {
   /** 写入文件（覆盖），父目录不存在时尝试创建 */
   writeFile(fileName: string, data: string): Promise<Result<boolean>>;
 
+  /** Compare the current bytes immediately before replacing an existing file. */
+  writeFileIfUnchanged?(fileName: string, data: string, expected: string): Promise<Result<ConditionalFileWrite>>;
+
   /** 原子创建完整的新文件。目标已存在时返回 exists。未实现表示存储无法保证独占创建。 */
   createFile?(fileName: string, data: string): Promise<Result<CreateFileOutcome>>;
 
@@ -88,8 +92,24 @@ export interface FileAdapter {
   suggestCopyName(baseName: string): Promise<Result<string>>;
 }
 
-const pendingCreates = new Map<string, Promise<Result<CreateFileOutcome>>>();
+const pendingWrites = new Map<string, Promise<unknown>>();
 const portableName = (name: string) => name.normalize('NFC').toLowerCase();
+
+/** Lock paths in the same order in every browser window, including transfers. */
+export function withGraphWriteLocks<T>(files: readonly string[], work: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  const keys = Array.from(new Set(files.map(file => `nodespace:create:${portableName(file)}`))).sort();
+  async function acquire(index: number): Promise<T> {
+    if (index === keys.length) return work();
+    const key = keys[index], next = () => acquire(index + 1);
+    if (locks) return await locks.request(key, next);
+    const pending = (pendingWrites.get(key) ?? Promise.resolve()).then(next, next);
+    pendingWrites.set(key, pending);
+    try { return await pending; }
+    finally { if (pendingWrites.get(key) === pending) pendingWrites.delete(key); }
+  }
+  return acquire(0);
+}
 
 /** Compatibility for stores without an exclusive filesystem create. Cooperating tabs share a Web Lock when available. */
 export async function createFileWithFallback(
@@ -101,6 +121,7 @@ export async function createFileWithFallback(
   const stale = () => err('Graph destination changed');
   try {
     if (!canWrite()) return stale();
+    if (!isRelativeFilePath(fileName)) return err('Invalid file path');
     if (adapter.createFile) return await adapter.createFile(fileName, data);
     const create = async (): Promise<Result<CreateFileOutcome>> => {
       const listed = await adapter.listFiles();
@@ -113,6 +134,11 @@ export async function createFileWithFallback(
       for (const part of parts) entries = entries.find(entry => entry.kind === 'directory' && portableName(entry.name) === part)?.children ?? [];
       if (entries.some(entry => portableName(entry.name) === leaf)) return ok('exists');
 
+      if (adapter.statFile) {
+        const stat = await adapter.statFile(fileName);
+        if (!stat.ok) return stat;
+        if (stat.value !== null) return ok('exists');
+      }
       const existing = await adapter.readFile(fileName);
       if (!existing.ok) return existing;
       if (existing.value !== null) return ok('exists');
@@ -121,14 +147,45 @@ export async function createFileWithFallback(
       if (!written.ok) return written;
       return written.value ? ok('created') : err('Graph storage rejected the write');
     };
-    const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-    const key = `nodespace:create:${portableName(fileName)}`;
-    if (locks) return await locks.request(key, create);
-    const pending = (pendingCreates.get(key) ?? Promise.resolve()).then(create, create);
-    pendingCreates.set(key, pending);
-    try { return await pending; }
-    finally { if (pendingCreates.get(key) === pending) pendingCreates.delete(key); }
+    return await withGraphWriteLocks([fileName], create);
   } catch (error) {
     return err(error instanceof Error ? error.message : 'Unable to create graph');
   }
+}
+
+/** Save a recovered draft only over the version already seen by this editor. */
+export async function writeFileAgainstVersion(
+  adapter: FileAdapter,
+  fileName: string,
+  data: string,
+  expected: string | null,
+  canWrite: () => boolean,
+): Promise<Result<ConditionalFileWrite>> {
+  const stale = () => err('Graph destination changed');
+  if (!canWrite()) return stale();
+  if (expected !== null && adapter.writeFileIfUnchanged) {
+    const result = await adapter.writeFileIfUnchanged(fileName, data, expected);
+    return result.ok && result.value !== true && result.value.conflict === data ? ok(true) : result;
+  }
+
+  const compareAndWrite = async (): Promise<Result<ConditionalFileWrite>> => {
+    const current = await adapter.readFile(fileName);
+    if (!current.ok) return current;
+    if (!canWrite()) return stale();
+    if (current.value === data) return ok(true);
+    if (current.value !== expected) return ok({ conflict: current.value });
+    if (expected !== null) {
+      const written = await adapter.writeFile(fileName, data);
+      if (!written.ok) return written;
+      return written.value ? ok(true) : err('Graph storage rejected the write');
+    }
+
+    const created = await createFileWithFallback(adapter, fileName, data, canWrite);
+    if (!created.ok) return created;
+    if (created.value === 'created') return ok(true);
+    const collision = await adapter.readFile(fileName);
+    if (!collision.ok) return collision;
+    return collision.value === data ? ok(true) : ok({ conflict: collision.value });
+  };
+  return expected === null ? compareAndWrite() : withGraphWriteLocks([fileName], compareAndWrite);
 }

@@ -73,3 +73,20 @@ test('adding body after an unterminated last heading or frontmatter retains vali
   const mixed = '# 第一节\r\n混合\n换行\r\n';
   assert.equal(replaceMarkdownProjection(mixed, { kind: 'section', heading: '第一节' }, { body: '混合\n换行\n' }), mixed);
 });
+
+test('live body edits keep mixed endings at the next heading and inherit them for an empty slice', () => {
+  const original = '## 实验\r\n上一行  \r\n待改\n## 下一节\r\n原样';
+  const target = { kind: 'section', heading: '实验' };
+  assert.equal(replaceMarkdownProjection(original, target, {
+    body: '上一行  \r\n已改',
+    preserveBodyLineEndings: true,
+  }), '## 实验\r\n上一行  \r\n已改\n## 下一节\r\n原样');
+  assert.equal(replaceMarkdownProjection('## 实验\r\n', target, {
+    body: '新一行\n新二行\n',
+    preserveBodyLineEndings: true,
+  }), '## 实验\r\n新一行\r\n新二行\r\n');
+  assert.equal(replaceMarkdownProjection('## 第一节\r\n## 实验\n', target, {
+    body: '新一行\n新二行\n',
+    preserveBodyLineEndings: true,
+  }), '## 第一节\r\n## 实验\n新一行\n新二行\n');
+});

@@ -6,7 +6,8 @@
 import {Z_MODAL, Z_MODAL_BACKDROP, V } from "./layout-constants";
 
 export function activeDialogContainer(): HTMLElement {
-  return document.querySelector<HTMLElement>('dialog[open]') ?? document.body;
+  const focused = document.activeElement?.closest<HTMLElement>('dialog[open]');
+  return focused ?? Array.from(document.querySelectorAll<HTMLElement>('dialog[open]')).pop() ?? document.body;
 }
 
 export function wrapDialogTab(event: KeyboardEvent, overlay: HTMLElement, first: HTMLElement, last: HTMLElement): void {
@@ -18,6 +19,14 @@ export function wrapDialogTab(event: KeyboardEvent, overlay: HTMLElement, first:
 }
 
 export function safePrompt(msg: string, defaultValue?: string): Promise<string | null> {
+  return inputPrompt(msg, defaultValue).then(result => result?.value ?? null);
+}
+
+export function promptWithOption(msg: string, option: string) {
+  return inputPrompt(msg, undefined, option);
+}
+
+function inputPrompt(msg: string, defaultValue?: string, option?: string): Promise<{ value: string; checked: boolean } | null> {
   return new Promise((resolve) => {
     const opener = document.activeElement;
     const overlay = document.createElement('div');
@@ -30,6 +39,7 @@ export function safePrompt(msg: string, defaultValue?: string): Promise<string |
     box.className = 'fg-modal fg-prompt-dialog';
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', msg);
     box.style.cssText =
       `background:${V('--fg-surface', '#2d2d2d')};padding:16px;` +
       `border-radius:${V('--fg-radius-lg', '14px')};min-width:260px;` +
@@ -74,6 +84,17 @@ export function safePrompt(msg: string, defaultValue?: string): Promise<string |
     btnRow.appendChild(okBtn);
     box.appendChild(label);
     box.appendChild(input);
+    let checkbox: HTMLInputElement | undefined;
+    if (option) {
+      const choice = document.createElement('label');
+      choice.className = 'fg-modal-option';
+      checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      const description = document.createElement('span');
+      description.textContent = option;
+      choice.append(checkbox, description);
+      box.appendChild(choice);
+    }
     box.appendChild(btnRow);
     overlay.appendChild(box);
     activeDialogContainer().appendChild(overlay);
@@ -82,6 +103,7 @@ export function safePrompt(msg: string, defaultValue?: string): Promise<string |
     const cleanup = (val: string | null) => {
       if (closing) return;
       closing = true;
+      const result = val === null ? null : { value: val, checked: checkbox?.checked ?? false };
       document.removeEventListener('keydown', onKey);
       overlay.style.opacity = '0';
       box.style.opacity = '0';
@@ -90,7 +112,7 @@ export function safePrompt(msg: string, defaultValue?: string): Promise<string |
         const restore = overlay.contains(document.activeElement);
         overlay.remove();
         if (restore && opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
-        resolve(val);
+        resolve(result);
       }, 200);
     };
     const onKey = (e: KeyboardEvent) => {
@@ -103,7 +125,7 @@ export function safePrompt(msg: string, defaultValue?: string): Promise<string |
     overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup(null); });
     okBtn.onclick = () => { cleanup(input.value || null); };
     cancelBtn.onclick = () => { cleanup(null); };
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { cleanup(input.value || null); } });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) cleanup(input.value || null); });
     input.focus();
   });
 }

@@ -5,7 +5,7 @@ import { FileAdapter, FileEntry, CreateFileOutcome, type FileFingerprint, isRela
 interface ElectronAPI {
   readFile(path: string): Promise<string | { error: string }>;
   stat?(path: string): Promise<(FileFingerprint & { isDir: boolean }) | { error: string } | null>;
-  writeFile(path: string, content: string, expectedContent?: string): Promise<{ ok?: boolean; error?: string; conflict?: boolean; content?: string }>;
+  writeFile(path: string, content: string, expectedContent?: string): Promise<{ ok?: boolean; error?: string; conflict?: boolean; content?: string; missing?: boolean }>;
   createGraphFile(mount: string, fileName: string, content: string): Promise<{ outcome: CreateFileOutcome } | { error: string }>;
   readDir(path: string): Promise<({ name: string; kind: 'file' | 'directory' }[])>;
   mkdir(path: string): Promise<{ ok?: boolean; error?: string }>;
@@ -13,6 +13,55 @@ interface ElectronAPI {
   rename(oldPath: string, newPath: string): Promise<{ ok?: boolean; error?: string }>;
   copy(src: string, dst: string): Promise<{ ok?: boolean; error?: string }>;
   exists(path: string): Promise<boolean>;
+}
+
+export interface DesktopWatchScope {
+  workspaceRoot: string;
+  graphRoot: string;
+}
+
+function desktopPathKey(value: string | null): string {
+  if (!value) return '';
+  const key = value.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return /^(?:[a-z]:|\/\/)/i.test(key) ? key.toLowerCase() : key;
+}
+
+export function desktopWorkspacePathMatches(left: string | null, right: string | null): boolean {
+  return Boolean(left && right && desktopPathKey(left) === desktopPathKey(right));
+}
+
+export function desktopWorkspaceStorageScope(workspaceRoot: string, registeredGraphFolder?: string | null): string {
+  const relative = registeredGraphFolder?.trim().replace(/\\/g, '/').replace(/^\.\/+/, '') ?? '';
+  const parts = relative.split('/').filter(Boolean);
+  const valid = !/^(?:\/|[a-z]:)/i.test(relative) && parts.every(part => part !== '.' && part !== '..');
+  const graphRoot = valid && parts.length ? `${workspaceRoot.replace(/[\\/]+$/, '')}/${parts.join('/')}` : workspaceRoot;
+  return `electron:${desktopPathKey(graphRoot).replace(/\/+$/, '')}`;
+}
+
+export function isCurrentDesktopWatchScope(
+  scope: DesktopWatchScope | undefined, workspaceRoot: string | null, graphRoot?: string | null,
+): boolean {
+  if (!scope) return true;
+  return desktopWorkspacePathMatches(scope.workspaceRoot, workspaceRoot)
+    && (graphRoot === undefined || desktopWorkspacePathMatches(scope.graphRoot, graphRoot));
+}
+
+export function createUnavailableDesktopGraphAdapter(message: string): FileAdapter {
+  const unavailable = async () => err(message);
+  return {
+    listFiles: async () => ok([]),
+    readFile: unavailable,
+    statFile: unavailable,
+    writeFile: unavailable,
+    writeFileIfUnchanged: unavailable,
+    createFile: unavailable,
+    deleteFile: unavailable,
+    renameFile: unavailable,
+    copyFile: unavailable,
+    moveFile: unavailable,
+    createDirectory: unavailable,
+    suggestCopyName: unavailable,
+  };
 }
 
 function getEA(): ElectronAPI | null {
@@ -103,6 +152,20 @@ export function createElectronAdapter(mountPath: string): FileAdapter {
       }
     },
 
+    async writeFileIfUnchanged(fileName, data, expected) {
+      if (!isRelativeFilePath(fileName)) return err('Invalid file path');
+      try {
+        const ea = getEA();
+        if (!ea) return err('Electron API not available');
+        const result = await ea.writeFile(resolve(fileName), data, expected);
+        if (result?.missing) return ok({ conflict: null });
+        if (result?.conflict && typeof result.content === 'string') return ok({ conflict: result.content });
+        return result?.ok === true ? ok(true) : err(result?.error || 'Electron write failed');
+      } catch (error) {
+        return err(error instanceof Error ? error.message : 'Electron write failed');
+      }
+    },
+
     async createFile(fileName, data) {
       try {
         const ea = getEA();
@@ -155,17 +218,14 @@ export function createElectronAdapter(mountPath: string): FileAdapter {
     },
 
     async moveFile(srcPath, dstDir) {
+      const name = srcPath.split('/').pop()!;
+      const dstPath = joinPath(dstDir, name);
+      if (!isRelativeFilePath(srcPath) || !isRelativeFilePath(dstPath)) return err('Invalid file path');
       try {
         const ea = getEA();
         if (!ea) return err('Electron API not available');
-        const name = srcPath.split('/').pop()!;
-        const dstPath = joinPath(dstDir, name);
-        const raw = await ea.readFile(resolve(srcPath));
-        if (!raw || (raw as any).error) return err('Source not found');
-        const w = await ea.writeFile(resolve(dstPath), raw as string);
-        if (w && (w as any).error) return err((w as any).error);
-        await ea.delete(resolve(srcPath));
-        return ok(true);
+        const result = await ea.rename(resolve(srcPath), resolve(dstPath));
+        return result?.ok === true ? ok(true) : err(result?.error || 'Electron move failed');
       } catch (e: any) {
         return err(e.message || 'Electron move failed');
       }

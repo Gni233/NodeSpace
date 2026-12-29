@@ -53,6 +53,7 @@ export interface ObsidianBacklink {
 export interface ObsidianBlockDefinition {
   id: string;
   line: number;
+  startLine: number;
   text: string;
   sourceHeading?: string;
 }
@@ -77,9 +78,8 @@ export function normalizeObsidianPath(value: string): string {
 
 function maskIgnoredMarkdown(markdown: string): string[] {
   const source = String(markdown || '').replace(/^\uFEFF/, '');
-  const lines = source.split(/\r?\n/);
+  const lines = source.split(/\r\n|\r|\n/);
   const masked: string[] = [];
-  let fenced = false;
   let fenceMarker = '';
   let inComment = false;
   let inFrontmatter = lines[0]?.trim() === '---';
@@ -90,15 +90,17 @@ function maskIgnoredMarkdown(markdown: string): string[] {
       if (index > 0 && line.trim() === '---') inFrontmatter = false;
       continue;
     }
-    const fence = line.match(/^\s*(```+|~~~+)/);
-    if (fence) {
-      const marker = fence[1][0];
-      if (!fenced) { fenced = true; fenceMarker = marker; }
-      else if (marker === fenceMarker) { fenced = false; fenceMarker = ''; }
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMarker) {
+      if (fence && fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length && !fence[2].trim()) fenceMarker = '';
       masked.push(' '.repeat(line.length));
       continue;
     }
-    if (fenced) { masked.push(' '.repeat(line.length)); continue; }
+    if (fence && (fence[1][0] === '~' || !fence[2].includes('`'))) {
+      fenceMarker = fence[1];
+      masked.push(' '.repeat(line.length));
+      continue;
+    }
     let result = '';
     let cursor = 0;
     while (cursor < line.length) {
@@ -132,13 +134,14 @@ function maskIgnoredMarkdown(markdown: string): string[] {
   return masked;
 }
 
-function splitTarget(value: string): { target: string; heading?: string; block?: string; search?: boolean } {
-  const decoded = decodeLinkPart(value).trim();
-  if (decoded.startsWith('^^')) return { target: '', block: decoded.slice(2).trim(), search: true };
-  const hash = decoded.indexOf('#');
-  const target = decodeLinkPart(hash >= 0 ? decoded.slice(0, hash) : decoded).replace(/\?.*$/, '');
+function splitTarget(value: string, syntax: ObsidianLinkSyntax): { target: string; heading?: string; block?: string; search?: boolean } {
+  // In a Markdown URL, an encoded delimiter belongs to its filename or fragment.
+  const destination = syntax === 'markdown' ? value.trim() : decodeLinkPart(value);
+  if (destination.startsWith('^^')) return { target: '', block: destination.slice(2).trim(), search: true };
+  const hash = destination.indexOf('#');
+  const target = decodeLinkPart((hash >= 0 ? destination.slice(0, hash) : destination).replace(/\?.*$/, ''));
   if (hash < 0) return { target };
-  const fragment = decodeLinkPart(decoded.slice(hash + 1)).trim();
+  const fragment = decodeLinkPart(destination.slice(hash + 1)).trim();
   if (!target && (fragment.startsWith('#') || fragment.startsWith('^') && !BLOCK_ID.test(fragment.slice(1)))) {
     return { target, heading: fragment, search: true };
   }
@@ -146,20 +149,47 @@ function splitTarget(value: string): { target: string; heading?: string; block?:
   return fragment ? { target, heading: fragment } : { target };
 }
 
-function markdownDestination(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('<')) {
-    const close = trimmed.indexOf('>');
-    if (close > 0) return trimmed.slice(1, close);
+export function parseObsidianWikiLink(body: string): Pick<ObsidianLinkOccurrence, 'target' | 'heading' | 'block' | 'search' | 'alias'> {
+  const pipe = body.indexOf('|');
+  if (pipe < 0) return splitTarget(body, 'wikilink');
+  const alias = body.slice(pipe + 1).trim();
+  return { ...splitTarget(body.slice(0, pipe), 'wikilink'), ...(alias ? { alias } : {}) };
+}
+
+const MARKDOWN_LINK_END = /^(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*\)/;
+const MAX_MARKDOWN_LINK_NESTING = 32;
+
+function markdownDestinationAt(line: string, start: number): { value: string; end: number } | undefined {
+  const rest = line.slice(start);
+  if (/^[ \t]*</.test(rest)) {
+    const destination = rest.match(/^[ \t]*<((?:\\.|[^<>\\])*)>/);
+    if (!destination) return;
+    const close = rest.slice(destination[0].length).match(MARKDOWN_LINK_END);
+    if (close) return { value: destination[1], end: start + destination[0].length + close[0].length };
+    return;
   }
-  const title = trimmed.match(/^(.*?)(?:\s+["'][^"']*["'])\s*$/);
-  return (title?.[1] || trimmed).trim();
+
+  let depth = 0;
+  for (let cursor = 0; cursor < rest.length; cursor++) {
+    const character = rest[cursor];
+    if (character === '\\' && /[\\()<>]/.test(rest[cursor + 1] || '')) {
+      cursor++;
+      continue;
+    }
+    if (depth === 0 && /[ \t)]/.test(character)) {
+      const close = rest.slice(cursor).match(MARKDOWN_LINK_END);
+      if (close) return { value: rest.slice(0, cursor).trim(), end: start + cursor + close[0].length };
+      while (/[ \t]/.test(rest[cursor + 1] || '')) cursor++;
+    }
+    if (character === '(' && ++depth > MAX_MARKDOWN_LINK_NESTING) return;
+    if (character === ')') depth--;
+  }
 }
 
 /** Extract links without interpreting them. Fenced code, inline code, comments,
  * and frontmatter are masked so examples do not become graph relations. */
 export function extractObsidianLinks(markdown: string): ObsidianLinkOccurrence[] {
-  const sourceLines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const sourceLines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const maskedLines = maskIgnoredMarkdown(markdown);
   const occurrences: ObsidianLinkOccurrence[] = [];
   let sourceHeading: string | undefined;
@@ -172,33 +202,29 @@ export function extractObsidianLinks(markdown: string): ObsidianLinkOccurrence[]
     for (const match of masked.matchAll(/(!?)\[\[([^\]\n]+)\]\]/g)) {
       const start = match.index || 0;
       const raw = original.slice(start, start + match[0].length);
-      const body = match[2];
-      const pipe = body.indexOf('|');
-      const destination = pipe >= 0 ? body.slice(0, pipe) : body;
-      const alias = pipe >= 0 ? body.slice(pipe + 1).trim() : '';
-      const parts = splitTarget(destination);
       occurrences.push({
         raw,
         syntax: 'wikilink',
         disposition: match[1] ? 'embed' : 'link',
-        target: parts.target,
-        ...(parts.heading ? { heading: parts.heading } : {}),
-        ...(parts.block ? { block: parts.block } : {}),
-        ...(alias ? { alias } : {}),
+        ...parseObsidianWikiLink(match[2]),
         line: index + 1,
         column: start + 1,
         ...(sourceHeading ? { sourceHeading } : {}),
-        ...(parts.search ? { search: true } : {}),
       });
     }
 
-    for (const match of masked.matchAll(/(!?)\[([^\]\n]*)\]\(([^)\n]+)\)/g)) {
-      const destination = markdownDestination(match[3]);
+    const markdownLink = /(!?)\[([^\]\n]*)\]\(/g;
+    let match: RegExpExecArray | null;
+    while ((match = markdownLink.exec(masked))) {
+      const parsed = markdownDestinationAt(masked, markdownLink.lastIndex);
+      if (!parsed) continue;
+      markdownLink.lastIndex = parsed.end;
+      const destination = parsed.value.replace(/\\([\\()<>])/g, '$1').trim();
       if (!destination || EXTERNAL_TARGET.test(destination)) continue;
-      const parts = splitTarget(destination);
-      const start = match.index || 0;
+      const parts = splitTarget(destination, 'markdown');
+      const start = match.index;
       occurrences.push({
-        raw: original.slice(start, start + match[0].length),
+        raw: original.slice(start, parsed.end),
         syntax: 'markdown',
         disposition: match[1] ? 'embed' : 'link',
         target: parts.target,
@@ -228,8 +254,16 @@ interface ResourceLookup {
 
 // Vault scans publish a new snapshot, so a changed library has a fresh lookup.
 const resourceLookups = new WeakMap<ObsidianLinkIndex, ResourceLookup>();
-const backlinkLookups = new WeakMap<ObsidianLinkIndex, Map<string, ObsidianBacklink[]>>();
-const linkPathKey = (value: string) => normalizeObsidianPath(value).toLocaleLowerCase('zh-CN');
+type BacklinkLookup = Map<string, ObsidianBacklink[]>;
+interface BacklinkBuild {
+  lookup: BacklinkLookup;
+  remaining: Generator<void>;
+  background?: Promise<void>;
+}
+const backlinkLookups = new WeakMap<ObsidianLinkIndex, BacklinkLookup>();
+const backlinkBuilds = new WeakMap<ObsidianLinkIndex, BacklinkBuild>();
+const linkPathKey = (value: string) => normalizeObsidianPath(value).toLowerCase();
+const compareLinkPaths = new Intl.Collator('zh-CN').compare;
 
 function resourceLookup(index: ObsidianLinkIndex): ResourceLookup {
   const cached = resourceLookups.get(index);
@@ -245,10 +279,10 @@ function resourceLookup(index: ObsidianLinkIndex): ResourceLookup {
   };
   resources.forEach((resource, position) => {
     add(paths, linkPathKey(resource.path), position);
-    const name = String(resource.name || resource.path.split('/').pop() || '').toLocaleLowerCase('zh-CN');
+    const name = String(resource.name || resource.path.split('/').pop() || '').toLowerCase();
     add(names, name, position);
     const matches = new Set([withoutMarkdownExtension(name), resource.title, resource.documentTitle, ...(resource.aliases || [])]
-      .map(term => String(term || '').toLocaleLowerCase('zh-CN')));
+      .map(term => String(term || '').toLowerCase()));
     for (const term of matches) add(terms, term, position);
   });
   const lookup = { resources, paths, names, terms };
@@ -256,10 +290,9 @@ function resourceLookup(index: ObsidianLinkIndex): ResourceLookup {
   return lookup;
 }
 
-function sameDirectory(sourcePath: string, targetPath: string): boolean {
-  const sourceDirectory = normalizeObsidianPath(sourcePath).split('/').slice(0, -1).join('/').toLocaleLowerCase('zh-CN');
-  const targetDirectory = normalizeObsidianPath(targetPath).split('/').slice(0, -1).join('/').toLocaleLowerCase('zh-CN');
-  return sourceDirectory === targetDirectory;
+function parentDirectory(normalizedPath: string): string {
+  const separator = normalizedPath.lastIndexOf('/');
+  return separator < 0 ? '' : normalizedPath.slice(0, separator);
 }
 
 function resolvedLabel(resource: ObsidianLinkResource | undefined, occurrence: ObsidianLinkOccurrence): string {
@@ -270,8 +303,8 @@ function resolvedLabel(resource: ObsidianLinkResource | undefined, occurrence: O
   return raw.replace(/\.[^.]+$/, '');
 }
 
-/** Resolve with deterministic, Obsidian-like precedence: explicit/relative path,
- * then a unique same-folder match, then a unique vault-wide basename/title. */
+/** Resolve explicitly relative or rooted links in their named directory.
+ * Filename and title matching is available for links without a directory. */
 export function resolveObsidianLink(
   index: ObsidianLinkIndex,
   sourcePath: string,
@@ -293,14 +326,27 @@ export function resolveObsidianLink(
   }
 
   const rawTarget = decodeLinkPart(occurrence.target).replace(/\\/g, '/');
-  const sourceDirectory = normalizeObsidianPath(sourcePath).split('/').slice(0, -1).join('/');
+  const sourceDirectory = parentDirectory(normalizeObsidianPath(sourcePath));
   const rootTarget = normalizeObsidianPath(rawTarget);
   const relativeTarget = normalizeObsidianPath(`${sourceDirectory}/${rawTarget}`);
-  const wantedPaths = [...new Set([
-    ...(rawTarget.startsWith('./') || rawTarget.startsWith('../') ? [relativeTarget, rootTarget] : [rootTarget]),
-    ...(occurrence.syntax === 'markdown' && relativeTarget !== rootTarget ? [relativeTarget] : []),
-    ...(!/\.[^/]+$/.test(rootTarget) ? [`${rootTarget}.md`, ...(relativeTarget !== rootTarget ? [`${relativeTarget}.md`] : [])] : []),
-  ].map(value => value.toLocaleLowerCase('zh-CN')))];
+  const explicitlyRelative = rawTarget.startsWith('./') || rawTarget.startsWith('../');
+  const explicitPath = explicitlyRelative || rawTarget.startsWith('/');
+  const hasDirectory = rawTarget.includes('/');
+  const primaryTarget = explicitlyRelative ? relativeTarget : rootTarget;
+  const allowRelativeFallback = !explicitPath && relativeTarget !== rootTarget;
+  // An unqualified attachment belongs to the note's folder when present there.
+  const sibling = allowRelativeFallback && !hasDirectory ? paths.get(relativeTarget.toLowerCase()) : undefined;
+  const siblingKind = sibling?.length === 1 ? resources[sibling[0]].kind : undefined;
+  const hasSiblingAttachment = siblingKind && siblingKind !== 'markdown' && siblingKind !== 'graph';
+  const wantedPaths = rawTarget.endsWith('/') ? [] : [...new Set([
+    ...(hasSiblingAttachment ? [relativeTarget] : []),
+    primaryTarget,
+    ...(occurrence.syntax === 'markdown' && allowRelativeFallback ? [relativeTarget] : []),
+    ...(!/\.[^/]+$/.test(primaryTarget) ? [
+      `${primaryTarget}.md`,
+      ...(allowRelativeFallback ? [`${relativeTarget}.md`] : []),
+    ] : []),
+  ].map(value => value.toLowerCase()))];
   for (const wanted of wantedPaths) {
     const exact = paths.get(wanted);
     if (exact?.length === 1) {
@@ -308,12 +354,16 @@ export function resolveObsidianLink(
       return { status: 'resolved', occurrence, resource, candidates: [resource], displayLabel: resolvedLabel(resource, occurrence) };
     }
   }
+  if (hasDirectory) {
+    return { status: 'missing', occurrence, candidates: [], displayLabel: resolvedLabel(undefined, occurrence) };
+  }
 
-  const targetLeaf = (rootTarget.split('/').pop() || rootTarget).toLocaleLowerCase('zh-CN');
+  const targetLeaf = (rootTarget.split('/').pop() || rootTarget).toLowerCase();
   const targetStem = withoutMarkdownExtension(targetLeaf);
   const matches = new Set([...(names.get(targetLeaf) ?? []), ...(terms.get(targetStem) ?? [])]);
   const loose = [...matches].sort((left, right) => left - right).map(position => resources[position]);
-  const nearby = loose.filter(resource => sameDirectory(sourcePath, resource.path));
+  const sourceDirectoryKey = sourceDirectory.toLowerCase();
+  const nearby = loose.filter(resource => parentDirectory(normalizeObsidianPath(resource.path)).toLowerCase() === sourceDirectoryKey);
   const candidates = nearby.length === 1 ? nearby : loose;
   if (candidates.length === 1) {
     return { status: 'resolved', occurrence, resource: candidates[0], candidates, displayLabel: resolvedLabel(candidates[0], occurrence) };
@@ -326,31 +376,86 @@ export function resolveObsidianLink(
   };
 }
 
+function* collectBacklinks(index: ObsidianLinkIndex, lookup: BacklinkLookup): Generator<void> {
+  for (const note of index.notes || []) {
+    const source = linkPathKey(note.path);
+    for (const occurrence of note.links || []) {
+      const resolution = resolveObsidianLink(index, note.path, occurrence);
+      if (resolution.status === 'resolved' && resolution.resource) {
+        const target = linkPathKey(resolution.resource.path);
+        if (source !== target) {
+          const backlink = { source: note, occurrence, resolution };
+          const entries = lookup.get(target);
+          if (entries) entries.push(backlink);
+          else lookup.set(target, [backlink]);
+        }
+      }
+      yield;
+    }
+    yield;
+  }
+  for (const entries of lookup.values()) {
+    entries.sort((left, right) => compareLinkPaths(normalizeObsidianPath(left.source.path), normalizeObsidianPath(right.source.path))
+      || left.occurrence.line - right.occurrence.line);
+    yield;
+  }
+}
+
+function startBacklinkBuild(index: ObsidianLinkIndex): BacklinkBuild {
+  const existing = backlinkBuilds.get(index);
+  if (existing) return existing;
+  const lookup: BacklinkLookup = new Map();
+  const build = { lookup, remaining: collectBacklinks(index, lookup) };
+  backlinkBuilds.set(index, build);
+  return build;
+}
+
+function publishBacklinks(index: ObsidianLinkIndex, build: BacklinkBuild): void {
+  backlinkLookups.set(index, build.lookup);
+  backlinkBuilds.delete(index);
+}
+
+/** Galleries can yield between batches while all readers share the same snapshot. */
+export function prepareObsidianBacklinks(index: ObsidianLinkIndex): Promise<void> {
+  if (backlinkLookups.has(index)) return Promise.resolve();
+  const build = startBacklinkBuild(index);
+  if (!build.background) build.background = (async () => {
+    try {
+      while (backlinkBuilds.get(index) === build) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (backlinkBuilds.get(index) !== build) return;
+        const deadline = performance.now() + 6;
+        do {
+          if (build.remaining.next().done) {
+            publishBacklinks(index, build);
+            return;
+          }
+        } while (performance.now() < deadline);
+      }
+    } catch (error) {
+      backlinkBuilds.delete(index);
+      throw error;
+    }
+  })();
+  return build.background;
+}
+
 export function obsidianBacklinksForPath(
   index: ObsidianLinkIndex,
   targetPath: string,
 ): ObsidianBacklink[] {
   let lookup = backlinkLookups.get(index);
   if (!lookup) {
-    lookup = new Map();
-    for (const note of index.notes || []) {
-      const source = linkPathKey(note.path);
-      for (const occurrence of note.links || []) {
-        const resolution = resolveObsidianLink(index, note.path, occurrence);
-        if (resolution.status !== 'resolved' || !resolution.resource) continue;
-        const target = linkPathKey(resolution.resource.path);
-        if (source === target) continue;
-        const backlink = { source: note, occurrence, resolution };
-        const entries = lookup.get(target);
-        if (entries) entries.push(backlink);
-        else lookup.set(target, [backlink]);
-      }
+    const build = startBacklinkBuild(index);
+    try {
+      // A graph can finish work already started by the gallery.
+      while (!build.remaining.next().done) {}
+    } catch (error) {
+      backlinkBuilds.delete(index);
+      throw error;
     }
-    for (const entries of lookup.values()) {
-      entries.sort((left, right) => normalizeObsidianPath(left.source.path).localeCompare(normalizeObsidianPath(right.source.path), 'zh-CN')
-        || left.occurrence.line - right.occurrence.line);
-    }
-    backlinkLookups.set(index, lookup);
+    publishBacklinks(index, build);
+    lookup = build.lookup;
   }
   return lookup.get(linkPathKey(targetPath))?.slice() ?? [];
 }
@@ -367,7 +472,7 @@ function compactBlockText(value: string): string {
 /** Extract addressable blocks only; callers decide which referenced blocks are
  * worth projecting as nodes, so ordinary documents do not explode in size. */
 export function extractObsidianBlocks(markdown: string): ObsidianBlockDefinition[] {
-  const sourceLines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const sourceLines = String(markdown || '').replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const maskedLines = maskIgnoredMarkdown(markdown);
   const blocks: ObsidianBlockDefinition[] = [];
   let sourceHeading: string | undefined;
@@ -378,10 +483,19 @@ export function extractObsidianBlocks(markdown: string): ObsidianBlockDefinition
     if (!match) continue;
     let start = index;
     const standalone = maskedLines[index].trim() === `^${match[1]}`;
-    if (standalone) start = Math.max(0, index - 1);
+    if (standalone) {
+      let previous = index - 1;
+      while (previous >= 0 && !sourceLines[previous].trim()) previous--;
+      if (previous >= 0 && maskedLines[previous].trim()) start = previous;
+    }
     while (start > 0 && maskedLines[start - 1].trim() && !/^\s{0,3}#{1,6}\s+/.test(maskedLines[start - 1])) start--;
     const text = compactBlockText(sourceLines.slice(start, index + 1).join('\n'));
-    blocks.push({ id: match[1], line: index + 1, text, ...(sourceHeading ? { sourceHeading } : {}) });
+    blocks.push({ id: match[1], line: index + 1, startLine: start + 1, text, ...(sourceHeading ? { sourceHeading } : {}) });
   }
   return blocks;
+}
+
+export function findObsidianBlock(markdown: string, id: string, line?: number): ObsidianBlockDefinition | undefined {
+  const matches = extractObsidianBlocks(markdown).filter(block => block.id === id);
+  return matches.find(block => block.line === line) ?? matches[0];
 }

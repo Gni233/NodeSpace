@@ -41,6 +41,8 @@ test('semantic lens zoom bands use hysteresis instead of flickering at one thres
   assert.equal(resolveSemanticLensBand(1.07, 'balanced'), 'reading');
   assert.equal(resolveSemanticLensBand(0.95, 'reading'), 'reading');
   assert.equal(resolveSemanticLensBand(0.93, 'reading'), 'balanced');
+  assert.equal(resolveSemanticLensBand(1.227, 'overview'), 'reading');
+  assert.equal(resolveSemanticLensBand(0.432, 'reading'), 'overview');
 });
 
 test('adaptive lens prioritizes focus, explicit neighbors, and semantic echoes within a budget', async () => {

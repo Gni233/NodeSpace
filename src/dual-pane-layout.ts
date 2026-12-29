@@ -9,12 +9,20 @@ export interface MultiPaneDOM {
   addPane: () => HTMLDivElement;
   removePane: () => void;
   layoutPanes: () => void;
+  showOnlyPane: (pane?: HTMLElement) => void;
+  readSplitRatios: () => number[];
+  restoreSplitRatios: (ratios: readonly number[]) => void;
+  readonly isCompact: boolean;
+  readonly firstSplitRatio: number;
+  setFirstSplitRatio: (ratio: number) => void;
+  setFocusedPane: (index: number) => void;
   /** 设置窗格点击聚焦回调 */
   onPaneFocus: (fn: ((index: number) => void) | null) => void;
 }
 
 const DIVIDER_WIDTH = 6;
 const MIN_PANE = 80;
+const COMPACT_PANES_WIDTH = 650;
 
 export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
   const splitContainer = document.createElement('div');
@@ -26,6 +34,9 @@ export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
   // 每个分割线拖拽后的宽度比例（相对于分屏总数）
   // 例如 2 列 → ratios = [leftRatio]，3 列 → ratios = [col0Ratio, col1Ratio]
   const ratios: number[] = [];
+  let focusedPane = PANE_LEFT;
+  let compact = false;
+  let isolatedPane: HTMLElement | undefined;
 
   function makeDivider(): HTMLDivElement {
     const d = document.createElement('div');
@@ -62,29 +73,29 @@ export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
   });
 
   window.addEventListener('pointermove', (e) => {
-    if (draggingIdx < 0) return;
+    if (draggingIdx < 0 || compact) return;
     const rect = splitContainer.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const totalW = rect.width;
     const colCount = ratios.length + 1;
-    const colW = totalW / colCount;
-
-    // 计算该分割线可拖动范围
     const idx = draggingIdx;
-    const leftLimit = (idx * colW) + MIN_PANE;
-    const rightLimit = ((idx + 1) * colW) + (colW - MIN_PANE);
-    // 简化：限制分割线在合理范围内
-    const clamped = Math.max(MIN_PANE * (idx + 1), Math.min(totalW - MIN_PANE * (colCount - idx - 1), x));
+    const previous = (ratios[idx - 1] ?? 0) * totalW;
+    const next = (ratios[idx + 1] ?? 1) * totalW;
+    if (next - previous < 2 * MIN_PANE) return;
+    const clamped = Math.max(previous + MIN_PANE, Math.min(next - MIN_PANE, x));
     ratios[idx] = clamped / totalW;
     layoutPanes();
   });
 
-  window.addEventListener('pointerup', () => {
+  const stopDragging = () => {
     if (draggingIdx >= 0) {
-      dividers[draggingIdx].style.background = V('--fg-border-light', 'rgba(255,255,255,0.12)');
+      const divider = dividers[draggingIdx];
+      if (divider) divider.style.background = V('--fg-border-light', 'rgba(255,255,255,0.12)');
       draggingIdx = -1;
     }
-  });
+  };
+  window.addEventListener('pointerup', stopDragging);
+  window.addEventListener('pointercancel', stopDragging);
 
   function addPane(): HTMLDivElement {
     const pc = document.createElement('div');
@@ -124,13 +135,36 @@ export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
     layoutPanes();
   }
 
+  function updatePaneVisibility(visiblePanes: HTMLDivElement[]) {
+    const active = paneContainers[focusedPane];
+    const compactPane = visiblePanes.includes(active) ? active : visiblePanes[0];
+    for (const pane of paneContainers) {
+      const hidden = isolatedPane ? pane !== isolatedPane : compact && pane !== compactPane;
+      pane.inert = hidden;
+      pane.style.visibility = hidden ? 'hidden' : '';
+    }
+  }
+
   function layoutPanes() {
     const total = splitContainer.clientWidth;
     const cols = paneContainers.length;
     if (cols === 0) return;
 
     const visiblePanes = paneContainers.filter(pc => pc.style.display !== 'none');
-    if (visiblePanes.length <= 1) {
+    if (isolatedPane && !visiblePanes.includes(isolatedPane as HTMLDivElement)) isolatedPane = undefined;
+    compact = total > 0 && total < COMPACT_PANES_WIDTH && visiblePanes.length > 1;
+    updatePaneVisibility(visiblePanes);
+    if (isolatedPane) {
+      isolatedPane.style.left = '0';
+      isolatedPane.style.width = total + 'px';
+      for (const divider of dividers) divider.style.display = 'none';
+    } else if (compact) {
+      for (const pane of visiblePanes) {
+        pane.style.left = '0';
+        pane.style.width = total + 'px';
+      }
+      for (const divider of dividers) divider.style.display = 'none';
+    } else if (visiblePanes.length <= 1) {
       const vp = visiblePanes[0] || paneContainers[0];
       vp.style.left = '0';
       vp.style.width = total + 'px';
@@ -139,7 +173,11 @@ export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
       for (const d of dividers) d.style.display = '';
       let left = 0;
       for (let i = 0; i < cols; i++) {
-        const right = i < ratios.length ? Math.round(ratios[i] * total) : total;
+        const remaining = cols - i - 1;
+        const minStep = MIN_PANE + DIVIDER_WIDTH;
+        const right = remaining
+          ? Math.min(total - remaining * minStep, Math.max(left + minStep, Math.round(ratios[i] * total)))
+          : total;
         const w = Math.max(MIN_PANE, right - left - (i < cols - 1 ? DIVIDER_WIDTH / 2 : 0));
         paneContainers[i].style.left = left + 'px';
         paneContainers[i].style.width = w + 'px';
@@ -164,5 +202,24 @@ export function createMultiPaneLayout(appShell: HTMLElement): MultiPaneDOM {
   });
 
   return { splitContainer, paneContainers, dividers, addPane, removePane, layoutPanes,
+    showOnlyPane(pane) { isolatedPane = pane; layoutPanes(); },
+    readSplitRatios: () => [...ratios],
+    restoreSplitRatios(positions) {
+      if (positions.length !== ratios.length) return;
+      ratios.splice(0, ratios.length, ...positions);
+      layoutPanes();
+    },
+    get isCompact() { return compact; },
+    get firstSplitRatio() { return (ratios[0] ?? 0.5) / (ratios[1] ?? 1); },
+    setFirstSplitRatio: (ratio) => {
+      if (!ratios.length) return;
+      ratios[0] = ratio * (ratios[1] ?? 1);
+      layoutPanes();
+    },
+    setFocusedPane: (index) => {
+      if (index === focusedPane) return;
+      focusedPane = index;
+      if (compact) updatePaneVisibility(paneContainers.filter(pane => pane.style.display !== 'none'));
+    },
     onPaneFocus: (fn) => { _onPaneFocus = fn; } };
 }

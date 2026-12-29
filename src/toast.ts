@@ -47,14 +47,44 @@ function easingCSS(name: string): string {
   return map[name] || 'ease';
 }
 
-export function showToast(msg: string, type: 'info' | 'success' | 'error' | 'warning' = 'info', duration = 2500): void {
+interface ToastAction {
+  label: string;
+  activate(): void;
+}
+
+export function showToast(msg: string, type: 'info' | 'success' | 'error' | 'warning' = 'info', duration = 2500, action?: ToastAction): void {
   const container = ensureContainer();
   const toast = document.createElement('div');
   toast.className = 'fg-toast';
   toast.dataset.type = type;
-  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
   const color = COLORS[type] || COLORS.info;
-  toast.textContent = msg;
+  let dismissTimer: ReturnType<typeof setTimeout>;
+  const dismiss = () => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(-10px) scale(0.95)';
+    toast.style.transition = `opacity ${DURATION.fast}ms ease, transform ${DURATION.fast}ms ease`;
+    setTimeout(() => toast.remove(), DURATION.fast);
+  };
+  if (action) {
+    const message = document.createElement('span');
+    message.textContent = msg;
+    message.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = action.label;
+    button.onclick = () => {
+      clearTimeout(dismissTimer);
+      toast.remove();
+      action.activate();
+    };
+    button.addEventListener('focus', () => clearTimeout(dismissTimer));
+    button.addEventListener('blur', () => { if (toast.isConnected) dismissTimer = setTimeout(dismiss, duration); });
+    toast.classList.add('has-action');
+    toast.append(message, button);
+  } else {
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    toast.textContent = msg;
+  }
   toast.style.cssText =
     `padding:7px 16px;border-radius:${V('--fg-radius-md', '10px')};` +
     `font-size:${V('--fg-font-md', '0.85em')};color:${V('--fg-text', '#fff')};` +
@@ -63,7 +93,7 @@ export function showToast(msg: string, type: 'info' | 'success' | 'error' | 'war
     `border:1px solid ${V('--fg-glass-border', 'rgba(255,255,255,0.1)')};` +
     `box-shadow:${V('--fg-shadow-md', '0 4px 16px rgba(0,0,0,0.4)')};` +
     'backdrop-filter:blur(var(--fg-glass-blur-md,10px));-webkit-backdrop-filter:blur(var(--fg-glass-blur-md,10px));' +
-    'opacity:0;transform:translateY(10px);pointer-events:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:80vw;' +
+    'opacity:0;transform:translateY(10px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:80vw;' +
     'will-change:opacity,transform;';
 
   container.appendChild(toast);
@@ -78,17 +108,12 @@ export function showToast(msg: string, type: 'info' | 'success' | 'error' | 'war
   animateIn(toast, offsetIndex);
 
   // Auto dismiss
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transform = 'translateY(-10px) scale(0.95)';
-    toast.style.transition = `opacity ${DURATION.fast}ms ease, transform ${DURATION.fast}ms ease`;
-    setTimeout(() => toast.remove(), DURATION.fast);
-  }, duration);
+  dismissTimer = setTimeout(dismiss, duration);
 }
 
 export function confirmAction(
   msg: string,
-  labels: { confirm?: string; cancel?: string } = {},
+  labels: { confirm?: string; cancel?: string; body?: HTMLElement; validate?: () => boolean } = {},
 ): Promise<boolean> {
   return new Promise((resolve) => {
     const host = activeDialogContainer();
@@ -100,7 +125,8 @@ export function confirmAction(
       'display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity 0.2s ease;';
     const dialog = document.createElement('div');
     dialog.className = 'fg-modal fg-confirm-dialog';
-    dialog.setAttribute('role', 'alertdialog');
+    dialog.setAttribute('role', labels.body ? 'dialog' : 'alertdialog');
+    dialog.setAttribute('aria-label', msg);
     dialog.setAttribute('aria-modal', 'true');
     dialog.style.cssText =
       `background:${V('--fg-surface-elevated', 'rgba(40,42,48,0.92)')};` +
@@ -134,6 +160,7 @@ export function confirmAction(
     btnRow.appendChild(cancelBtn);
     btnRow.appendChild(okBtn);
     dialog.appendChild(label);
+    if (labels.body) dialog.appendChild(labels.body);
     dialog.appendChild(btnRow);
     dialog.style.opacity = '0';
     dialog.style.transform = 'scale(0.95)';
@@ -159,16 +186,24 @@ export function confirmAction(
         resolve(val);
       }, 200);
     };
+    const confirm = () => { if (!labels.validate || labels.validate()) cleanup(true); };
     const onKeyDown = (e: KeyboardEvent) => {
-      wrapDialogTab(e, overlay, cancelBtn, okBtn);
+      wrapDialogTab(e, overlay, labels.body?.querySelector('input:not(:disabled)') ?? cancelBtn, okBtn);
+      if (!e.defaultPrevented && e.key === 'Enter' && !e.isComposing && labels.validate
+        && e.target instanceof HTMLInputElement && e.target.type === 'text' && labels.body?.contains(e.target)) {
+        e.preventDefault();
+        confirm();
+        return;
+      }
       if (e.defaultPrevented || e.key !== 'Escape') return;
       e.preventDefault();
       cleanup(false);
     };
     document.addEventListener('keydown', onKeyDown);
-    okBtn.onclick = () => cleanup(true);
+    okBtn.onclick = confirm;
     cancelBtn.onclick = () => cleanup(false);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup(false); });
-    (host === document.body ? okBtn : cancelBtn).focus({ preventScroll: true });
+    (labels.body?.querySelector<HTMLInputElement>('input:not(:disabled)') ?? (host === document.body ? okBtn : cancelBtn))
+      .focus({ preventScroll: true });
   });
 }

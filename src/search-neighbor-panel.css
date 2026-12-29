@@ -1,0 +1,103 @@
+.ns-search-neighbors {
+  position: absolute;
+  z-index: 44;
+  top: calc(var(--fg-editor-shell-bottom, 50px) + 8px);
+  right: max(12px, env(safe-area-inset-right));
+  box-sizing: border-box;
+  display: flex;
+  width: min(504px, calc(100% - 24px));
+  max-height: min(57dvh, calc(100% - var(--fg-editor-shell-bottom, 50px) - 80px));
+  flex-direction: column;
+  color: var(--fg-text);
+  background: var(--ns-frosted-panel);
+  border: 1px solid var(--ns-stroke-strong);
+  border-radius: 14px;
+  box-shadow: var(--ns-frosted-rim), var(--ns-shadow-panel);
+  backdrop-filter: var(--ns-frosted-filter);
+  overflow: hidden;
+}
+.ns-search-neighbors[hidden], .ns-search-neighbors [hidden] { display: none; }
+.fg-app-shell.is-markdown-editor-open .ns-search-neighbors { visibility: hidden; }
+.ns-search-neighbors-heading {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px 5px 14px;
+}
+.ns-search-neighbors-heading h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 650; }
+.ns-search-neighbors button {
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ns-search-neighbors-close { width: 34px; min-height: 34px; }
+.ns-search-neighbors .ns-search-neighbors-close { font-size: 20px; }
+.ns-search-neighbors .ns-search-neighbors-clear { color: var(--fg-text-muted); font-size: 12px; min-height: 34px; padding: 0 7px; }
+.ns-search-neighbors button:hover { background: var(--fg-button-hover); }
+.ns-search-neighbors button[aria-pressed='true'] { background: var(--ns-accent-soft); color: var(--fg-accent); }
+.ns-search-neighbors-sources, .ns-search-neighbors-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 12px;
+}
+.ns-search-neighbors-sources {
+  padding: 8px 14px;
+  border-block: 1px solid var(--ns-stroke);
+  background: var(--ns-accent-soft);
+  font-size: 12px;
+}
+.ns-search-neighbors-sources > div { min-width: 0; }
+.ns-search-neighbors-side { margin-inline-end: 7px; color: var(--fg-text-muted); }
+.ns-search-neighbors-sources strong { font-weight: 650; overflow-wrap: anywhere; }
+.ns-search-neighbors-sources small {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  color: var(--fg-text-muted);
+  font-size: inherit;
+}
+.ns-search-neighbors-body { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.ns-search-neighbors-body:focus-visible { outline-offset: -3px; }
+.ns-search-neighbors-list, .ns-search-neighbors-list ul { margin: 0; padding: 0; list-style: none; }
+.ns-search-neighbors-list > li { padding: 10px 14px 12px; }
+.ns-search-neighbors-list > li + li { border-block-start: 1px solid var(--ns-stroke); }
+.ns-search-neighbors-list h3 { margin: -3px 0 4px; font-size: 13px; font-weight: 650; }
+.ns-search-neighbors-match { text-align: start; padding: 4px 6px; margin-inline-start: -6px; max-width: 100%; overflow-wrap: anywhere; }
+.ns-search-neighbors-pair > ul:nth-child(2) { padding-inline-start: 12px; border-inline-start: 1px solid var(--ns-stroke); }
+.ns-search-neighbor + .ns-search-neighbor { margin-top: 8px; }
+.ns-search-neighbor-context {
+  display: block;
+  margin: 1px 0 3px;
+  color: var(--fg-text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.ns-search-neighbors .ns-search-neighbor-relation {
+  display: grid;
+  grid-template-columns: 1em minmax(0, 1fr);
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  text-align: start;
+  padding: 3px 5px;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ns-search-neighbor-arrow { color: var(--fg-accent); }
+.ns-search-neighbor-unavailable { display: block; margin: 3px 0 4px 5px; color: var(--fg-text-muted); font-size: 11px; }
+.ns-search-neighbor-no-caption, .ns-search-neighbors-empty { color: var(--fg-text-muted); }
+.ns-search-neighbors-empty { margin: 0; padding: 14px; font-size: 13px; }
+@media (pointer: coarse) {
+  .ns-search-neighbors-close { width: 44px; min-height: 44px; }
+  .ns-search-neighbors .ns-search-neighbors-clear { min-height: 44px; }
+  .ns-search-neighbors-match, .ns-search-neighbors .ns-search-neighbor-relation { min-height: 36px; }
+}
+@media (max-width: 650px) {
+  .ns-search-neighbors[data-preview] { max-height: min(35dvh, 250px); }
+}

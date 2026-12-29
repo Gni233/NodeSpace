@@ -394,15 +394,12 @@ export function buildSettings(
     // 高级设置
     const advancedDetails = document.createElement("details");
     advancedDetails.className = 'fg-settings-details fg-settings-advanced';
-    advancedDetails.style.cssText = `margin-top:2px;border-top:1px solid ${V('--fg-border-light', 'rgba(255,255,255,0.08)')};padding-top:6px;`;
     const advancedSum = document.createElement("summary");
     advancedSum.className = 'fg-settings-details-summary';
     advancedSum.textContent = "详细参数";
-    advancedSum.style.cssText = `font-size:${V('--fg-font-sm', '0.8em')};cursor:pointer;opacity:0.6;padding:2px 0;`;
     advancedDetails.appendChild(advancedSum);
     const advancedBody = document.createElement("div");
     advancedBody.className = 'fg-settings-details-body';
-    advancedBody.style.cssText = "padding:4px 0;";
     const onMechanicsChange = () => { densitySelect.value = detectForceDensityPreset(getForceDensitySettings()); };
     const refreshAppearance = () => { draw(); getSaveData()(); };
 
@@ -412,7 +409,6 @@ export function buildSettings(
     const mechSum = document.createElement("summary");
     mechSum.className = 'fg-settings-subsummary';
     mechSum.textContent = "力导向布局";
-    mechSum.style.cssText = `font-size:${V('--fg-font-xs', '0.72em')};cursor:pointer;opacity:0.5;margin-top:6px;`;
     mechanicsDet.appendChild(mechSum);
     const mechBody = document.createElement("div");
     mechBody.className = 'fg-settings-subbody';
@@ -434,7 +430,6 @@ export function buildSettings(
     const appearSum = document.createElement("summary");
     appearSum.className = 'fg-settings-subsummary';
     appearSum.textContent = "节点、连线与交互";
-    appearSum.style.cssText = `font-size:${V('--fg-font-xs', '0.72em')};cursor:pointer;opacity:0.5;margin-top:4px;`;
     appearDet.appendChild(appearSum);
     const appearBody = document.createElement("div");
     appearBody.className = 'fg-settings-subbody';
@@ -477,7 +472,6 @@ export function buildSettings(
     const glSum = document.createElement("summary");
     glSum.className = 'fg-settings-subsummary';
     glSum.textContent = "集合标签";
-    glSum.style.cssText = `font-size:${V('--fg-font-xs', '0.72em')};cursor:pointer;opacity:0.5;margin-top:4px;`;
     groupLabelDet.appendChild(glSum);
     const glBody = document.createElement("div");
     glBody.className = 'fg-settings-subbody';
@@ -493,7 +487,6 @@ export function buildSettings(
     const gridSum = document.createElement("summary");
     gridSum.className = 'fg-settings-subsummary';
     gridSum.textContent = "网格与坐标轴";
-    gridSum.style.cssText = `font-size:${V('--fg-font-xs', '0.72em')};cursor:pointer;opacity:0.5;margin-top:4px;`;
     gridDet.appendChild(gridSum);
     const gridBody = document.createElement("div");
     gridBody.className = 'fg-settings-subbody';

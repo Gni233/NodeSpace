@@ -63,10 +63,9 @@ test('layout resizing and visual panning apply only the remaining keyboard inset
 });
 
 test('mobile shell wiring shares viewport variables across editors, menus, and feedback', async () => {
-  const [main, toolbar, tabs, contextMenu, styles, index] = await Promise.all([
+  const [main, toolbar, contextMenu, styles, index] = await Promise.all([
     readFile(path.join(root, 'src', 'main.ts'), 'utf8'),
     readFile(path.join(root, 'src', 'ui-mobile-toolbar.ts'), 'utf8'),
-    readFile(path.join(root, 'src', 'ui-tabs.ts'), 'utf8'),
     readFile(path.join(root, 'src', 'ui-contextmenu.ts'), 'utf8'),
     readFile(path.join(root, 'src', 'workspace-ui.css'), 'utf8'),
     readFile(path.join(root, 'index.html'), 'utf8'),
@@ -76,13 +75,22 @@ test('mobile shell wiring shares viewport variables across editors, menus, and f
   assert.match(main, /activateSelection:[\s\S]*?enterStructureForPane/);
   assert.match(toolbar, /bottom:calc\(10px[\s\S]*?--ns-visual-bottom/);
   assert.match(toolbar, /openBtn/);
-  assert.match(tabs, /tabsContainer\.scrollLeft/);
+  assert.match(toolbar, /touchPointer\.matches \|\| \(!desktop && window\.innerWidth < 820\)/);
   assert.match(contextMenu, /data-menu', 'context-submenu'/);
   assert.match(styles, /--ns-mobile-dock-clearance/);
   assert.match(styles, /is-mobile-keyboard-open/);
-  assert.match(styles, /\.fg-tab:not\(\.is-active\):not\(:focus-within\) \[data-tab-close\]/);
-  assert.match(styles, /\.fg-tab \.fg-tab-close \{ width: 44px !important; height: 44px !important/);
+  assert.doesNotMatch(styles, /\.fg-tab(?:-bar|-close|s\s*\{)/);
+  assert.match(styles, /html\.has-mobile-toolbar \.fg-editor-tools > \[data-mobile-duplicate='true'\]/);
   assert.match(styles, /\.fg-context-menu\[data-menu='context'\]/);
   assert.match(styles, /\.ns-md-editor[\s\S]*?--ns-visual-bottom/);
   assert.match(index, /height: 100vh; height: 100dvh/);
+});
+
+test('formula titles follow the visibility of their compact split pane', async () => {
+  const [panes, titles] = await Promise.all([
+    readFile(path.join(root, 'src', 'dual-pane-layout.ts'), 'utf8'),
+    readFile(path.join(root, 'src', 'node-title-math.ts'), 'utf8'),
+  ]);
+  assert.match(panes, /pane\.style\.visibility = hidden \? 'hidden' : ''/);
+  assert.match(titles, /title\.element\.style\.visibility = visible \? 'inherit' : 'hidden'/);
 });

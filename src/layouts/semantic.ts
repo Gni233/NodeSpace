@@ -1,11 +1,17 @@
 import type { GraphData } from '../data/storage';
 import type { LayoutController } from '../layout-controller';
-import { getConfiguredNodeRadius } from '../node-radius';
+import { COMPACT_FORMULA_TITLE_GAP, getConfiguredNodeRadius } from '../node-radius';
 
 export type SemanticLayoutStrategy = 'layered' | 'radial' | 'semantic' | 'isolated';
 export type SemanticCardKind = 'note' | 'fragment' | 'question' | 'task' | 'private';
 export type SemanticCardForm = 'card' | 'node';
 export type SemanticEchoKind = 'lexical';
+
+export interface SemanticFormulaTitleMetrics {
+  width: number;
+  height: number;
+  wrapWidth: number;
+}
 
 export interface SemanticCardMetrics {
   width: number;
@@ -14,6 +20,7 @@ export interface SemanticCardMetrics {
   excerpt: string;
   kind: SemanticCardKind;
   form: SemanticCardForm;
+  formulaTitle?: SemanticFormulaTitleMetrics;
   /** Original hierarchy radius retained when a card contracts back into a node. */
   nodeRadius?: number;
 }
@@ -101,6 +108,55 @@ export interface SemanticLayoutOptions {
   semanticThreshold?: number;
   /** Cards listed here are composed and rendered as compact nodes. */
   collapsedNodeIds?: ReadonlySet<string>;
+  measureFormulaTitle?: (node: GraphData['nodes'][number], form: SemanticCardForm) => SemanticFormulaTitleMetrics | undefined;
+}
+
+export interface NodeInsertionView {
+  id: string;
+  bounds: { left: number; top: number; right: number; bottom: number };
+}
+
+export interface SemanticLayoutViewAnchor {
+  id: string;
+  x: number;
+  y: number;
+}
+
+interface NodeFootprint { width: number; height: number }
+type PlacedFootprint = NodeFootprint & { x: number; y: number };
+
+/** Choose a visible gap near the center. When it is crowded, minimize overlap. */
+export function findPositionInView(
+  bounds: NodeInsertionView['bounds'], size: NodeFootprint, occupied: readonly PlacedFootprint[],
+): { x: number; y: number } {
+  const centerX = (bounds.left + bounds.right) / 2;
+  const centerY = (bounds.top + bounds.bottom) / 2;
+  const spanX = Math.max(0, bounds.right - bounds.left - size.width - 24);
+  const spanY = Math.max(0, bounds.bottom - bounds.top - size.height - 24);
+  const nearby = occupied.filter(point => Number.isFinite(point.x) && Number.isFinite(point.y)
+    && Math.abs(point.x - centerX) * 2 < bounds.right - bounds.left + point.width + 24
+    && Math.abs(point.y - centerY) * 2 < bounds.bottom - bounds.top + point.height + 24);
+  let best = { x: centerX, y: centerY };
+  let bestOverlap = Infinity;
+  let bestDistance = Infinity;
+  for (let row = -3; row <= 3; row++) {
+    for (let column = -3; column <= 3; column++) {
+      const x = centerX + column * spanX / 6;
+      const y = centerY + row * spanY / 6;
+      const overlap = nearby.reduce((sum, point) => {
+        const width = Math.max(0, (size.width + point.width) / 2 + 12 - Math.abs(x - point.x));
+        const height = Math.max(0, (size.height + point.height) / 2 + 12 - Math.abs(y - point.y));
+        return sum + width * height;
+      }, 0);
+      const distance = Math.hypot(x - centerX, y - centerY);
+      if (overlap < bestOverlap || overlap === bestOverlap && distance < bestDistance) {
+        best = { x, y };
+        bestOverlap = overlap;
+        bestDistance = distance;
+      }
+    }
+  }
+  return best;
 }
 
 const DEFAULTS = {
@@ -129,6 +185,7 @@ export function semanticNodeBody(node: any): string {
   if (node?.resourceRef && typeof node?._resourceReferencePreview === 'string') {
     return node._resourceReferencePreview.trim();
   }
+  if (typeof node?.resourceRef?.excerpt?.text === 'string') return node.resourceRef.excerpt.text.trim();
   return String(node?.note || '').trim();
 }
 
@@ -220,7 +277,7 @@ function truncateExcerpt(text: string, limit: number): string {
   return `${clean.slice(0, Math.max(1, limit - 1)).trimEnd()}…`;
 }
 
-function computeCardMetrics(node: any, collapsed = false): SemanticCardMetrics {
+function computeCardMetrics(node: any, collapsed = false, formulaTitle?: SemanticFormulaTitleMetrics): SemanticCardMetrics {
   const label = String(node.label || node.id || '').trim();
   const note = semanticNodeBody(node);
   const combined = `${label}\n${note}`.trim();
@@ -231,32 +288,40 @@ function computeCardMetrics(node: any, collapsed = false): SemanticCardMetrics {
     // title still owns enough layout space to avoid the label collisions that
     // a force-directed view could tolerate but a composed view should not.
     const visibleTitleLength = Math.min(9, Math.max(1, Array.from(label).length));
-    const width = Math.max(nodeRadius * 2 + 8, visibleTitleLength * 15 + 10);
-    const height = Math.max(nodeRadius * 2 + 8, (nodeRadius + 22) * 2);
-    return { width, height, titleLines: 1, excerpt: '', kind, form: 'node', nodeRadius };
+    const width = Math.max(nodeRadius * 2 + 8, (formulaTitle?.width ?? visibleTitleLength * 15) + 10);
+    const titleBottom = formulaTitle ? nodeRadius + COMPACT_FORMULA_TITLE_GAP + formulaTitle.height + 3 : 0;
+    const height = Math.max(nodeRadius + 22, titleBottom) * 2;
+    return { width, height, titleLines: 1, excerpt: '', kind, form: 'node', nodeRadius,
+      ...(formulaTitle ? { formulaTitle } : {}) };
   }
+  // Leave room for the largest leading inset and the media/kind badge.
+  const formulaCardWidth = formulaTitle ? formulaTitle.width + 61 : 0;
+  const extraTitleHeight = formulaTitle ? Math.max(0, formulaTitle.height - 18) : 0;
   if (node?.spaceRef?.kind === 'space' || node?.spaceRef?.kind === 'fragment') {
-    const width = node.spaceRef.kind === 'space' ? 244 : 226;
+    const width = Math.max(formulaCardWidth, node.spaceRef.kind === 'space' ? 244 : 226);
     const titleCapacity = Math.max(8, Math.floor((width - 48) / 16));
-    const titleLines = clamp(Math.ceil(Math.max(4, label.replace(/\s/g, '').length) / titleCapacity), 1, 2);
+    const titleLines = formulaTitle ? 1 : clamp(Math.ceil(Math.max(4, label.replace(/\s/g, '').length) / titleCapacity), 1, 2);
     return {
       width,
-      height: titleLines > 1 ? 164 : 150,
+      height: titleLines > 1 ? 164 : 150 + extraTitleHeight,
       titleLines,
       excerpt: truncateExcerpt(note, 54),
       kind,
       form: 'card',
+      ...(formulaTitle ? { formulaTitle } : {}),
     };
   }
   const titleLength = Math.max(4, label.replace(/\s/g, '').length);
-  const width = clamp(158 + Math.sqrt(titleLength) * 13 + Math.min(34, note.length * 0.18), 172, 246);
+  const width = formulaTitle ? Math.max(172, formulaCardWidth)
+    : clamp(158 + Math.sqrt(titleLength) * 13 + Math.min(34, note.length * 0.18), 172, 246);
   const titleCapacity = Math.max(8, Math.floor((width - 48) / 16));
-  const titleLines = clamp(Math.ceil(titleLength / titleCapacity), 1, 2);
+  const titleLines = formulaTitle ? 1 : clamp(Math.ceil(titleLength / titleCapacity), 1, 2);
   const availableChars = Math.max(11, Math.floor((width - 30) / 13));
   const excerpt = kind === 'private' ? '摘要已隐藏' : truncateExcerpt(note, availableChars * 3);
   const bodyLines = excerpt ? clamp(Math.ceil(excerpt.length / availableChars), 1, 3) : 0;
   const height = clamp(58 + (titleLines - 1) * 19 + bodyLines * 18 + (kind === 'task' ? 5 : 0), 64, 145);
-  return { width: Math.round(width), height: Math.round(height), titleLines, excerpt, kind, form: 'card' };
+  return { width: Math.round(width), height: Math.round(height + extraTitleHeight), titleLines, excerpt, kind, form: 'card',
+    ...(formulaTitle ? { formulaTitle } : {}) };
 }
 
 interface IndexedNode {
@@ -290,7 +355,7 @@ interface TextAnalysis {
 function buildTextAnalysis(
   indexed: IndexedNode[],
   edges: any[],
-  options: Required<Omit<SemanticLayoutOptions, 'collapsedNodeIds'>>,
+  options: typeof DEFAULTS,
 ): TextAnalysis {
   const edgeTextByNode = new Map(indexed.map(item => [item.id, [] as string[]]));
   for (const edge of edges) {
@@ -352,13 +417,16 @@ function buildTextAnalysis(
   const pairScores = new Map<string, number>();
   const pairKey = (a: string, b: string) => a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
   for (const list of postings.values()) {
-    // Very frequent terms are weak evidence and create quadratic pair tables.
-    // This cap is what keeps a large single-file notebook comfortably local.
-    if (list.length > Math.max(72, indexed.length * 0.18)) continue;
+    // Downweight common terms continuously instead of erasing an entire theme
+    // at a posting-size threshold. A deterministic sliding window bounds the
+    // work per posting and leaves existing candidate pairs stable on append.
+    const breadth = 24;
+    const frequencyWeight = Math.min(1, Math.max(72, indexed.length * 0.18) / list.length);
+    list.sort((a, b) => a.id.localeCompare(b.id));
     for (let left = 0; left < list.length; left++) {
-      for (let right = left + 1; right < list.length; right++) {
+      for (let right = left + 1; right < Math.min(list.length, left + breadth + 1); right++) {
         const key = pairKey(list[left].id, list[right].id);
-        pairScores.set(key, (pairScores.get(key) || 0) + list[left].weight * list[right].weight);
+        pairScores.set(key, (pairScores.get(key) || 0) + list[left].weight * list[right].weight * frequencyWeight);
       }
     }
   }
@@ -382,7 +450,8 @@ function buildTextAnalysis(
   for (const [key, similarity] of pairScores) {
     const [source, target] = key.split('\u0000');
     const mutual = chosen.get(source)?.has(target) && chosen.get(target)?.has(source);
-    if (!mutual && similarity < 0.34) continue;
+    const nominated = chosen.get(source)?.has(target) || chosen.get(target)?.has(source);
+    if (!mutual && !(nominated && similarity >= 0.34)) continue;
     affinities.push({
       source,
       target,
@@ -390,8 +459,19 @@ function buildTextAnalysis(
       mutual: !!mutual,
     });
   }
-  affinities.sort((a, b) => b.similarity - a.similarity || `${a.source}:${a.target}`.localeCompare(`${b.source}:${b.target}`));
-  return { profiles, affinities };
+  // Strong but non-reciprocal nominations may fill free slots, never bypass
+  // the per-card limit. Prefer reciprocal evidence before unilateral choices.
+  affinities.sort((a, b) => Number(b.mutual) - Number(a.mutual)
+    || b.similarity - a.similarity || `${a.source}:${a.target}`.localeCompare(`${b.source}:${b.target}`));
+  const degrees = new Map<string, number>();
+  const bounded = affinities.filter(({ source, target }) => {
+    if ((degrees.get(source) || 0) >= options.semanticNeighborLimit
+      || (degrees.get(target) || 0) >= options.semanticNeighborLimit) return false;
+    degrees.set(source, (degrees.get(source) || 0) + 1);
+    degrees.set(target, (degrees.get(target) || 0) + 1);
+    return true;
+  });
+  return { profiles, affinities: bounded };
 }
 
 interface ComponentLayout {
@@ -527,7 +607,7 @@ function layoutComponent(
   explicitAdjacency: Map<string, Set<string>>,
   incoming: Map<string, number>,
   byId: Map<string, IndexedNode>,
-  options: Required<Omit<SemanticLayoutOptions, 'collapsedNodeIds'>>,
+  options: typeof DEFAULTS,
 ): ComponentLayout {
   const minOrder = Math.min(...ids.map(id => byId.get(id)!.order));
   const cohesion = componentAffinities.length
@@ -634,7 +714,7 @@ function partitionSemanticTopics(
   affinities: readonly SemanticAffinity[],
   edges: readonly any[],
   byId: ReadonlyMap<string, IndexedNode>,
-  options: Required<Omit<SemanticLayoutOptions, 'collapsedNodeIds'>>,
+  options: typeof DEFAULTS,
 ): string[][] {
   const orderedIds = [...ids].sort((a, b) => byId.get(a)!.order - byId.get(b)!.order || a.localeCompare(b));
   if (orderedIds.length < 4) return [orderedIds];
@@ -721,10 +801,15 @@ function resolveOverlaps(
   positions: Map<string, SemanticLayoutPosition>,
   ordered: IndexedNode[],
   placementPriority?: ReadonlyMap<string, number>,
+  restoredPositions?: ReadonlySet<string>,
+  viewAnchorId?: string,
 ): void {
-  type Placed = { id: string; x: number; y: number; width: number; height: number };
+  type Placed = PlacedFootprint & { id: string };
   const cellSize = 150;
   const spatial = new Map<string, Placed[]>();
+  const overlaps = (a: PlacedFootprint, b: PlacedFootprint) =>
+    Math.abs(a.x - b.x) < (a.width + b.width) / 2 + 12
+    && Math.abs(a.y - b.y) < (a.height + b.height) / 2 + 12;
   const cellsFor = (x: number, y: number, width: number, height: number) => {
     const cells: string[] = [];
     const minX = Math.floor((x - width / 2) / cellSize), maxX = Math.floor((x + width / 2) / cellSize);
@@ -738,8 +823,7 @@ function resolveOverlaps(
       for (const other of spatial.get(key) || []) {
         if (seen.has(other.id)) continue;
         seen.add(other.id);
-        if (Math.abs(candidate.x - other.x) < (candidate.width + other.width) / 2 + 12
-          && Math.abs(candidate.y - other.y) < (candidate.height + other.height) / 2 + 12) return true;
+        if (overlaps(candidate, other)) return true;
       }
     }
     return false;
@@ -750,14 +834,22 @@ function resolveOverlaps(
       spatial.get(key)!.push(placed);
     }
   };
-  const source = [...ordered].sort((a, b) => Number(positions.get(b.id)?.pinned) - Number(positions.get(a.id)?.pinned)
+  const viewAnchor = viewAnchorId === undefined ? undefined : positions.get(viewAnchorId);
+  const viewFootprint = viewAnchor && {
+    x: viewAnchor.x, y: viewAnchor.y, width: viewAnchor.card.width, height: viewAnchor.card.height,
+  };
+  const anchored = (id: string) => positions.get(id)?.pinned || id === viewAnchorId;
+  const anchorPriority = (id: string) => anchored(id) ? (viewAnchor ? 2 : 1) : Number(restoredPositions?.has(id) ?? false);
+  const source = [...ordered].sort((a, b) => anchorPriority(b.id) - anchorPriority(a.id)
     || (placementPriority?.get(a.id) ?? 0) - (placementPriority?.get(b.id) ?? 0)
     || a.order - b.order || a.id.localeCompare(b.id));
   for (const item of source) {
     const point = positions.get(item.id);
     if (!point) continue;
     const candidate: Placed = { id: item.id, x: point.x, y: point.y, width: point.card.width, height: point.card.height };
-    if (!point.pinned && collides(candidate)) {
+    const movable = !anchored(item.id)
+      && (!restoredPositions?.has(item.id) || (viewFootprint && overlaps(candidate, viewFootprint)));
+    if (movable && collides(candidate)) {
       const startX = candidate.x, startY = candidate.y;
       outer: for (let ring = 1; ring <= 28; ring++) {
         const samples = Math.max(12, ring * 10);
@@ -791,9 +883,9 @@ function regionLabel(ids: string[], profiles: Map<string, TextProfile>): string 
   return selected.join(' · ');
 }
 
-function resizeRegions(
+export function resizeRegions(
   regions: readonly SemanticRegion[],
-  positions: ReadonlyMap<string, SemanticLayoutPosition>,
+  positions: ReadonlyMap<string, Pick<SemanticLayoutPosition, 'x' | 'y' | 'card'>>,
 ): SemanticRegion[] {
   return regions.flatMap(region => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -861,13 +953,13 @@ function semanticFingerprints(graph: GraphData): Map<string, string> {
  */
 export function computeSemanticLayout(graph: GraphData, options?: SemanticLayoutOptions): SemanticLayoutResult {
   const opts = { ...DEFAULTS, ...options };
-  const indexed = (graph.nodes || []).map((node, sourceIndex): IndexedNode => ({
-    node,
-    id: String(node.id),
-    sourceIndex,
-    order: nodeOrder(node, sourceIndex),
-    card: computeCardMetrics(node, options?.collapsedNodeIds?.has(String(node.id)) || false),
-  }));
+  const indexed = (graph.nodes || []).map((node, sourceIndex): IndexedNode => {
+    const id = String(node.id);
+    const collapsed = opts.collapsedNodeIds?.has(id) ?? false;
+    const formulaTitle = opts.measureFormulaTitle?.(node, collapsed ? 'node' : 'card');
+    return { node, id, sourceIndex, order: nodeOrder(node, sourceIndex),
+      card: computeCardMetrics(node, collapsed, formulaTitle) };
+  });
   const byId = new Map(indexed.map(item => [item.id, item]));
   const explicitAdjacency = new Map(indexed.map(item => [item.id, new Set<string>()]));
   const adjacency = new Map(indexed.map(item => [item.id, new Set<string>()]));
@@ -1086,6 +1178,8 @@ export function stabilizeSemanticLayout(
   graph: GraphData,
   ideal: SemanticLayoutResult,
   previous: SemanticLayoutMemory | undefined,
+  insertion?: NodeInsertionView,
+  viewAnchor?: SemanticLayoutViewAnchor,
 ): SemanticLayoutStabilization {
   const indexed = (graph.nodes || []).map((node, sourceIndex): IndexedNode => ({
     node,
@@ -1113,6 +1207,7 @@ export function stabilizeSemanticLayout(
 
   const resultPositions = new Map<string, SemanticLayoutPosition>();
   for (const [id, point] of ideal.positions) resultPositions.set(id, { ...point, card: { ...point.card } });
+  const inserted = insertion && !previousNodes[insertion.id] ? resultPositions.get(insertion.id) : undefined;
 
   const componentIds = new Map<number, string[]>();
   for (const [id, point] of ideal.positions) {
@@ -1150,6 +1245,8 @@ export function stabilizeSemanticLayout(
   const membershipNovelty = membershipNoveltySum / Math.max(1, indexed.length);
   const globalReframe = !!validPrevious && Math.max(changeRatio, membershipNovelty) > 0.42;
 
+  const restoredPositions = new Set<string>();
+  const priority = new Map<string, number>();
   if (validPrevious) {
     const changed = new Set(changedNodeIds);
     const fresh = new Set(newNodeIds);
@@ -1159,6 +1256,14 @@ export function stabilizeSemanticLayout(
         return entry && Number.isFinite(entry.x) && Number.isFinite(entry.y);
       });
       if (retained.length === 0) continue;
+      if (inserted) {
+        // A capture leaves the composed graph in place while its new node finds a gap.
+        for (const id of retained) {
+          const point = resultPositions.get(id)!;
+          if (!point.pinned) Object.assign(point, { x: previousNodes[id].x, y: previousNodes[id].y });
+        }
+        continue;
+      }
       const key = componentKeys.get(component)!;
       const unchanged = retained.length === ids.length && previousComponentSizes.get(key) === ids.length
         && validPrevious.compositions?.[key] === compositions[key]
@@ -1174,6 +1279,7 @@ export function stabilizeSemanticLayout(
         for (const id of ids) {
           const target = resultPositions.get(id)!, entry = previousNodes[id];
           target.x = entry.x; target.y = entry.y;
+          restoredPositions.add(id);
         }
         continue;
       }
@@ -1234,12 +1340,31 @@ export function stabilizeSemanticLayout(
       }
     }
 
-    const priority = new Map<string, number>();
     for (const item of indexed) {
       const entry = previousNodes[item.id];
       priority.set(item.id, !entry ? 3 : changed.has(item.id) ? 2 : entry.stability <= 0 ? 1 : 0);
     }
-    resolveOverlaps(resultPositions, indexed, priority);
+  }
+
+  // Reserve the node's current visual position for this layout pass. Its
+  // neighbors still go through collision placement, including restored cards.
+  let viewAnchorId: string | undefined;
+  if (!inserted && viewAnchor && Number.isFinite(viewAnchor.x) && Number.isFinite(viewAnchor.y)) {
+    const point = resultPositions.get(viewAnchor.id);
+    if (point && !point.pinned) {
+      point.x = viewAnchor.x;
+      point.y = viewAnchor.y;
+      viewAnchorId = viewAnchor.id;
+    }
+  }
+  if (!inserted && (validPrevious || viewAnchorId !== undefined)) {
+    resolveOverlaps(resultPositions, indexed, priority, restoredPositions, viewAnchorId);
+  }
+
+  if (inserted && insertion) {
+    const occupied = [...resultPositions.values()].filter(point => point !== inserted)
+      .map(point => ({ x: point.x, y: point.y, width: point.card.width, height: point.card.height }));
+    Object.assign(inserted, findPositionInView(insertion.bounds, inserted.card, occupied));
   }
 
   const memoryNodes: Record<string, SemanticLayoutMemoryNode> = {};

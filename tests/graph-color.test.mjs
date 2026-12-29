@@ -22,10 +22,11 @@ function expression(file, name, context) {
   return new Function('context', `with(context) { ${compile(`const value = ${initializer.getText(file)};`)}\nreturn value; }`)(context);
 }
 
-test('legacy placeholders keep following themes while explicit black and grey remain real choices', () => {
-  for (const value of ['#000000', '#000000FF', '#000']) assert.equal(color.getExplicitGraphColor({ color: value }, 'node'), null);
+test('legacy placeholders keep following themes while explicit black, blue and grey remain real choices', () => {
+  for (const value of ['#000000', '#000000FF', '#000', '#5B8FF9']) assert.equal(color.getExplicitGraphColor({ color: value }, 'node'), null);
   for (const value of ['#bfbfbf', '#BFBFBFFF']) assert.equal(color.getExplicitGraphColor({ color: value }, 'edge'), null);
   assert.equal(color.getExplicitGraphColor({ color: '#000000', colorMode: 'custom' }, 'node'), '#000000');
+  assert.equal(color.getExplicitGraphColor({ color: '#5B8FF9', colorMode: 'custom' }, 'node'), '#5B8FF9');
   assert.equal(color.getExplicitGraphColor({ color: '#BFBFBF', colorMode: 'custom' }, 'edge'), '#BFBFBF');
   assert.equal(color.getExplicitGraphColor({ color: '#a8563e' }, 'node'), '#a8563e');
   assert.equal(color.getExplicitGraphColor({ color: '#fff' }, 'node'), '#ffffff');
@@ -89,13 +90,23 @@ test('paper nodes inherit Claude heading colors only in hierarchical mode', asyn
 test('semantic edge paint preserves curated theme colors and explicit legacy-grey choices', () => {
   const context = { conflict: false, userDashed: false, semanticMode: true, explicitColor: null,
     opts: { semanticColors: { explicit: '#8b8170' } }, grammar: { role: 'explicit' }, e: {} };
-  assert.equal(expression(edges, 'baseColor', context), '#8b8170');
+  assert.equal(expression(edges, 'graphColor', context), '#8b8170');
   context.explicitColor = '#BFBFBF';
-  assert.equal(expression(edges, 'baseColor', context), '#BFBFBF');
-  const gradient = { useGradient: true, explicitColor: '#BFBFBF' };
+  const graphColor = expression(edges, 'graphColor', context);
+  assert.equal(graphColor, '#BFBFBF');
+  const colorContext = { graphColor, comparisonAccent: undefined, comparisonTone: '#447868' };
+  assert.equal(expression(edges, 'baseColor', colorContext), '#447868');
+  assert.equal(expression(edges, 'baseColor', { ...colorContext, comparisonTone: undefined }), '#BFBFBF');
+  assert.equal(expression(edges, 'baseColor', { ...colorContext, comparisonAccent: '#a44d35' }), '#a44d35');
+  const gradient = { useGradient: true, explicitColor: '#BFBFBF', comparisonTone: undefined, comparisonAccent: undefined };
   assert.equal(expression(edges, 'edgeGradient', gradient), false);
   gradient.explicitColor = null;
   assert.equal(expression(edges, 'edgeGradient', gradient), true);
+  gradient.comparisonTone = '#447868';
+  assert.equal(expression(edges, 'edgeGradient', gradient), false);
+  gradient.comparisonTone = undefined;
+  gradient.comparisonAccent = '#a44d35';
+  assert.equal(expression(edges, 'edgeGradient', gradient), false);
 });
 
 class Element {

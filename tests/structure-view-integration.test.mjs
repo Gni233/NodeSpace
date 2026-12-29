@@ -119,7 +119,7 @@ test('pane events are scoped and reject proxy mutation, linking, dragging, copy,
   const bindText = bind.getText(mainFile);
   assert.match(bindText, /const effectiveGraph = paneGraphFacade\(pi, scopedPaneGraph\)/);
   assert.match(bindText, /getSimulation: \(\) => getSM\(\)\.getSim\(\)/);
-  assert.match(bindText, /onNodeDoubleClick: \(id: string\) => enterStructureForPane\(pi, id\)/);
+  assert.match(bindText, /onNodeDoubleClick: \(id: string\) => \{[\s\S]*?enterStructureForPane\(pi, id\)/);
   assert.match(bindText, /if \(pi\.structureView \|\| isReadOnlyNode\(sourceId\)/);
 
   const eventSource = await readFile(path.join(root, 'src', 'ui-events.ts'), 'utf8');

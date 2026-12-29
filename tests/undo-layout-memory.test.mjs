@@ -112,10 +112,12 @@ test('undoing to a graph without spatial memory removes only that cache and keep
   compose(graph);
   const memory = structuredClone(graph.settings.semanticLayoutMemory);
   graph.settings.fontFamily = 'serif';
+  const captured = { ...graph.settings };
   manager.undo(graph);
   assert.equal(graph.settings.semanticLayoutMemory, undefined);
   assert.equal(graph.settings.graphTheme, 'paper-light');
   assert.equal(graph.settings.fontFamily, 'serif');
+  assert.deepEqual(JSON.parse(serializeGraphSnapshot(graph, captured)).settings, { graphTheme: 'paper-light', fontFamily: 'serif' });
   manager.redo(graph);
   assert.deepEqual(graph.settings.semanticLayoutMemory, memory);
   assert.equal(graph.settings.fontFamily, 'serif');

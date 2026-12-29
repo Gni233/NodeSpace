@@ -64,14 +64,19 @@ test('canvas event disposer explicitly unregisters external listeners and pane l
   assert.match(eventsSource, /canvas\.removeEventListener\("pointerdown", onPointerDown, \{ capture: true \}\)/);
   assert.match(eventsSource, /canvas\.removeEventListener\("pointermove", onPointerMove\)/);
   assert.match(eventsSource, /canvas\.removeEventListener\("pointercancel", onPointerCancel\)/);
+  assert.match(eventsSource, /canvas\.removeEventListener\('lostpointercapture', onPointerCancel\)/);
+  assert.match(eventsSource, /window\.removeEventListener\('blur', onWindowBlur\)/);
+  assert.match(eventsSource, /window\.removeEventListener\('orientationchange', onOrientationChange\)/);
+  assert.match(eventsSource, /document\.removeEventListener\('keydown', onCancelGestureKey\)/);
   assert.match(eventsSource, /canvas\.removeEventListener\("pointerleave", onPointerLeave\)/);
   assert.match(eventsSource, /canvas\.removeEventListener\("contextmenu", onContextMenu\)/);
   assert.match(eventsSource, /ctx\.viewport\?\.off\?\.\('drag-start', onViewportDragStart\)/);
+  assert.match(eventsSource, /ctx\.viewport\?\.off\?\.\('pinch-start', onViewportPinchStart\)/);
+  assert.match(eventsSource, /ctx\.viewport\?\.off\?\.\('pinch-end', onViewportPinchEnd\)/);
   assert.match(eventsSource, /hideNotePreview\(\);\s*notePreview\.destroy\(\)/);
   assert.match(eventsSource, /canvas\.removeEventListener\('wheel', hideNotePreview\)/);
   assert.match(eventsSource, /for \(const timer of pendingTimers\) clearTimeout\(timer\)/);
-  assert.match(eventsSource, /canvas\.releasePointerCapture\(activePointerId\)/);
-  assert.match(eventsSource, /if \(ctx\.viewport && !ctx\.isCardGridMode\?\.\(\)\) ctx\.viewport\.pause = false/);
+  assert.match(eventsSource, /pendingTimers\.clear\(\);[\s\S]*?finishRightGesture\(\);\s*cancelPointerGesture\(\);/);
 
   assert.match(paneStateSource, /disposeCanvasEvents: \(\(\) => void\) \| null/);
   assert.match(paneManagerSource, /pane\.disposeCanvasEvents\?\.\(\);[\s\S]*?pane\.disposeCanvasEvents = null/);

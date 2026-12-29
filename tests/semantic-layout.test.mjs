@@ -20,6 +20,91 @@ async function importTypeScriptModule(filePath) {
 
 const graph = (nodes, edges = [], groups = []) => ({ nodes, edges, groups });
 
+test('a viewport insertion finds a visible gap while retaining the existing composition', async () => {
+  const { computeSemanticLayout, stabilizeSemanticLayout } = await importTypeScriptModule(
+    path.join(root, 'src', 'layouts', 'semantic.ts'),
+  );
+  const data = graph([{ id: 'root', label: '实验记录', headingLevel: 1 }]);
+  const original = stabilizeSemanticLayout(data, computeSemanticLayout(data), undefined);
+  const rootPoint = original.result.positions.get('root');
+  const bounds = { left: rootPoint.x - 390, right: rootPoint.x + 390, top: rootPoint.y - 270, bottom: rootPoint.y + 270 };
+  data.nodes.push({ id: 'excerpt', label: '实验摘录', headingLevel: 4, resourceRef: { excerpt: { text: '原文选区。' } } });
+  const ideal = computeSemanticLayout(data);
+  const withExcerpt = stabilizeSemanticLayout(data, ideal, original.memory, { id: 'excerpt', bounds });
+  const point = withExcerpt.result.positions.get('excerpt');
+  const stayed = withExcerpt.result.positions.get('root');
+  assert.deepEqual([stayed.x, stayed.y], [rootPoint.x, rootPoint.y]);
+  assert.ok(point.x - point.card.width / 2 > bounds.left && point.x + point.card.width / 2 < bounds.right);
+  assert.ok(point.y - point.card.height / 2 > bounds.top && point.y + point.card.height / 2 < bounds.bottom);
+  assert.ok(Math.abs(point.x - stayed.x) >= (point.card.width + stayed.card.width) / 2
+    || Math.abs(point.y - stayed.y) >= (point.card.height + stayed.card.height) / 2);
+  assert.ok(!point.pinned);
+  const reopened = stabilizeSemanticLayout(data, ideal, withExcerpt.memory);
+  assert.deepEqual(reopened.result.positions.get('excerpt'), point);
+});
+
+test('reopening a saved local arrangement keeps coordinates outside its selected region', async () => {
+  const { computeSemanticLayout, stabilizeSemanticLayout } = await importTypeScriptModule(
+    path.join(root, 'src', 'layouts', 'semantic.ts'),
+  );
+  const data = graph([{ id: 'question', label: '问题' }, { id: 'observation', label: '观察' },
+    { id: 'outside', label: '外围' }], [{ source: 'question', target: 'observation' }]);
+  const ideal = computeSemanticLayout(data);
+  const { memory } = stabilizeSemanticLayout(data, ideal, undefined);
+  Object.assign(memory.nodes.question, { x: 0, y: 0 });
+  Object.assign(memory.nodes.observation, { x: 40, y: 60 });
+  Object.assign(memory.nodes.outside, { x: 50, y: 60 });
+  const restored = stabilizeSemanticLayout(data, ideal, memory);
+  for (const [id, entry] of Object.entries(memory.nodes)) {
+    const point = restored.result.positions.get(id);
+    assert.deepEqual([point.x, point.y], [entry.x, entry.y]);
+  }
+});
+
+test('resolving a zoom band reserves the live selection and lets nearby cards move', async () => {
+  const { computeSemanticLayout, stabilizeSemanticLayout } = await importTypeScriptModule(
+    path.join(root, 'src', 'layouts', 'semantic.ts'),
+  );
+  const data = graph([
+    { id: 'selected', label: '天体运行时的轨迹', note: '形成清晰构图后查看局部。' },
+    { id: 'neighbor', label: '植物志', note: '沿湖记录稻属和蒿属。' },
+    { id: 'elsewhere', label: '瓷器鉴赏', note: '对比釉色。' },
+    { id: 'pin', label: '声音的频谱', fixed: true, x: 1400, y: 1000 },
+  ]);
+  const compact = computeSemanticLayout(data, { collapsedNodeIds: new Set(['selected']) });
+  const { memory } = stabilizeSemanticLayout(data, compact, undefined);
+  Object.assign(memory.nodes.selected, { x: -2, y: -2 });
+  Object.assign(memory.nodes.neighbor, { x: 95, y: 4 });
+  Object.assign(memory.nodes.elsewhere, { x: 820, y: 810 });
+  const previous = structuredClone(memory);
+  const ideal = computeSemanticLayout(data);
+  const liveAnchor = { id: 'selected', x: 6.25, y: -5.75 };
+  const normal = stabilizeSemanticLayout(data, ideal, memory);
+  const expanded = stabilizeSemanticLayout(data, ideal, memory, undefined, liveAnchor);
+  const expandedNode = expanded.result.positions.get('selected');
+  const neighbor = expanded.result.positions.get('neighbor');
+  const outside = expanded.result.positions.get('elsewhere');
+  const pin = expanded.result.positions.get('pin');
+
+  assert.deepEqual([expandedNode.x, expandedNode.y], [liveAnchor.x, liveAnchor.y]);
+  assert.notDeepEqual([normal.result.positions.get('selected').x, normal.result.positions.get('selected').y], [liveAnchor.x, liveAnchor.y]);
+  assert.equal(expandedNode.card.form, 'card');
+  assert.equal(Boolean(expandedNode.pinned), false);
+  assert.equal(data.nodes[0].fixed, undefined);
+  assert.ok(Math.abs(expandedNode.x - neighbor.x) >= (expandedNode.card.width + neighbor.card.width) / 2
+    || Math.abs(expandedNode.y - neighbor.y) >= (expandedNode.card.height + neighbor.card.height) / 2);
+  assert.deepEqual([outside.x, outside.y], [820, 810]);
+  assert.deepEqual([pin.x, pin.y, pin.pinned], [1400, 1000, true]);
+  assert.deepEqual(memory, previous);
+
+  const narrowed = stabilizeSemanticLayout(data, compact, expanded.memory, undefined, liveAnchor);
+  const compactNode = narrowed.result.positions.get('selected');
+  assert.deepEqual([compactNode.x, compactNode.y, compactNode.card.form, Boolean(compactNode.pinned)],
+    [liveAnchor.x, liveAnchor.y, 'node', false]);
+  assert.deepEqual(stabilizeSemanticLayout(data, ideal, memory, undefined, { id: 'pin', x: 30, y: 40 }), normal);
+  assert.deepEqual(stabilizeSemanticLayout(data, ideal, memory, undefined, { ...liveAnchor, x: NaN }), normal);
+});
+
 test('semantic layout uses hierarchy and heading information for stable layers', async () => {
   const { computeSemanticLayout } = await importTypeScriptModule(
     path.join(root, 'src', 'layouts', 'semantic.ts'),
@@ -112,6 +197,38 @@ test('a pair of compact ideas stays close while expanded cards keep reading spac
   assert.ok(distance(reading) >= 300);
   assert.ok(distance(compact) < distance(reading) * 0.6);
   assert.equal(JSON.stringify(data), before);
+});
+
+test('measured formula titles reserve space for the rendered equation in both node forms', async () => {
+  const { computeSemanticLayout, stabilizeSemanticLayout } = await importTypeScriptModule(
+    path.join(root, 'src', 'layouts', 'semantic.ts'),
+  );
+  const nodes = [
+    { id: 'formula', label: '偏振 $x$', headingLevel: 6, note: '正文仍需要自己的位置' },
+    { id: 'pin', label: '棱镜', headingLevel: 6, fixed: true, x: 20, y: 40 },
+    { id: 'remote', label: '书店' },
+  ];
+  const data = graph(nodes, [{ source: 'pin', target: 'formula' }]);
+  for (const form of ['card', 'node']) {
+    const collapsedNodeIds = form === 'node' ? new Set(nodes.map(node => node.id)) : undefined;
+    const short = { width: 46, height: 18, wrapWidth: 210 };
+    const tall = { width: 190, height: 81, wrapWidth: 210 };
+    const layout = metrics => computeSemanticLayout(data, {
+      collapsedNodeIds, semanticThreshold: 2,
+      measureFormulaTitle: (node, candidate) => node.id === 'formula' && candidate === form ? metrics : undefined,
+    });
+    const before = stabilizeSemanticLayout(data, layout(short));
+    const after = stabilizeSemanticLayout(data, layout(tall), before.memory);
+    const oldCard = before.result.positions.get('formula').card;
+    const point = after.result.positions.get('formula'), pin = after.result.positions.get('pin');
+    assert.deepEqual(point.card.formulaTitle, tall);
+    assert.ok(point.card.width > oldCard.width);
+    assert.ok(point.card.height - oldCard.height >= tall.height - short.height);
+    assert.ok(Math.abs(point.x - pin.x) >= (point.card.width + pin.card.width) / 2
+      || Math.abs(point.y - pin.y) >= (point.card.height + pin.card.height) / 2);
+    assert.deepEqual([pin.x, pin.y], [20, 40]);
+    assert.deepEqual(after.result.positions.get('remote'), before.result.positions.get('remote'));
+  }
 });
 
 test('radial topology ranks occupy separate rings without label collisions', async () => {
@@ -526,7 +643,7 @@ test('application keeps automatic layout local and force optional', async () => 
   assert.match(paneState, /layoutMode: 'auto'/);
   assert.match(main, /layoutButton\('自动整理', 'auto'/);
   assert.match(main, /layoutButton\('自由（力导向）', 'force'/);
-  assert.match(main, /computeSemanticLayout\(targetGraph, \{ collapsedNodeIds \}\)/);
+  assert.match(main, /computeSemanticLayout\(targetGraph, \{\s*collapsedNodeIds,\s*measureFormulaTitle:/);
   assert.match(main, /stabilizeSemanticLayout/);
   assert.match(main, /semanticLayoutMemory/);
   assert.doesNotMatch(main + layout, /LocalSemanticEmbeddingProvider|semanticVectors|qwen-local|127\.0\.0\.1:1234|\/embeddings/);
@@ -550,4 +667,31 @@ test('application keeps automatic layout local and force optional', async () => 
   assert.match(main, /activateSemanticLayoutForPane\(pi, true\)/);
   assert.doesNotMatch(main, /graphNode\.layout\s*=/);
   assert.doesNotMatch(mcp, /自动布局相对偏移/);
+});
+
+test('repeated note templates retain bounded semantic echoes across the former posting cliff', async () => {
+  const { computeSemanticLayout } = await importTypeScriptModule(path.join(root, 'src', 'layouts', 'semantic.ts'));
+  const nodes = Array.from({ length: 74 }, (_, index) => ({
+    id: `note${String(index).padStart(3, '0')}`, label: 'photosynthesis',
+  }));
+  let previous;
+  for (let count = 70; count <= 74; count++) {
+    const result = computeSemanticLayout(graph(nodes.slice(0, count)));
+    const keys = new Set(result.echoes.map(echo => `${echo.source}:${echo.target}`));
+    assert.ok(keys.size > 10, `count=${count}: topic must not disappear`);
+    assert.ok(keys.size <= count * 3 / 2, `count=${count}: degree cap`);
+    const degree = new Map();
+    for (const { source, target } of result.echoes) {
+      degree.set(source, (degree.get(source) || 0) + 1);
+      degree.set(target, (degree.get(target) || 0) + 1);
+    }
+    assert.ok([...degree.values()].every(value => value <= 3));
+    if (previous) {
+      const retained = [...previous].filter(key => keys.has(key)).length;
+      assert.ok(retained >= previous.size * 0.8, `count=${count}: existing candidate continuity`);
+    }
+    previous = keys;
+  }
+  const explicit = computeSemanticLayout(graph(nodes, [{ source: 'note000', target: 'note001' }]));
+  assert.ok(!explicit.echoes.some(echo => echo.source === 'note000' && echo.target === 'note001'));
 });

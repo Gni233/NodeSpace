@@ -308,15 +308,29 @@ test('canvas pointer gestures keep taps, drags, box selection, long press, and c
   assert.equal(gesture.end(5), null);
 });
 
+test('a foreground touch restores only the viewport pan plugins it paused, leaving pinch live', async () => {
+  const { pauseTouchViewportPan } = await importTypeScriptModule(path.join(root, 'src', 'canvas-gesture-state.ts'));
+  const modes = new Map([['drag', { paused: false }], ['wheel', { paused: true }], ['pinch', { paused: false }]]);
+  const resume = pauseTouchViewportPan({ plugins: {
+    get: name => modes.get(name),
+    pause: name => { modes.get(name).paused = true; },
+    resume: name => { modes.get(name).paused = false; },
+  } });
+  assert.deepEqual([...modes.values()].map(mode => mode.paused), [true, true, false]);
+  resume();
+  assert.deepEqual([...modes.values()].map(mode => mode.paused), [false, true, false]);
+});
+
 test('hover focus remains latched until another node or background click', async () => {
   const events = await readFile(path.join(root, 'src', 'ui-events.ts'), 'utf8');
   const main = await readFile(path.join(root, 'src', 'main.ts'), 'utf8');
   const shared = await readFile(path.join(root, 'src', 'shared-state.ts'), 'utf8');
   assert.match(shared, /get focusHoverNodeId\(\)/);
-  assert.match(events, /if \(hoverNode\) sharedState\.focusHoverNodeId = hoverNode\.id/);
+  assert.match(events, /if \(hoverNode\) \{\s*sharedState\.focusHoverCanvas = canvas;\s*sharedState\.focusHoverNodeId = hoverNode\.id/);
   assert.match(events, /if \(!node\) sharedState\.focusHoverNodeId = null/);
   assert.doesNotMatch(events, /pointerleave[\s\S]{0,180}focusHoverNodeId = null/);
-  assert.match(main, /if \(sharedState\.focusHoverNodeId\)[\s\S]*?addFocusNode\(sharedState\.focusHoverNodeId\)/);
+  assert.match(main, /const paneHoverId = sharedState\.focusHoverCanvas === pixi\.app\.canvas \? sharedState\.focusHoverNodeId : null/);
+  assert.match(main, /if \(paneHoverId\)[\s\S]*?addFocusNode\(paneHoverId\)/);
 });
 
 test('canvas input uses one Pointer Events path and box selection owns the viewport immediately', async () => {
@@ -324,11 +338,11 @@ test('canvas input uses one Pointer Events path and box selection owns the viewp
   const styles = await readFile(path.join(root, 'index.html'), 'utf8');
   assert.doesNotMatch(source, /addEventListener\(["']touch(?:start|move|end|cancel)/);
   assert.doesNotMatch(source, /addEventListener\(["']click["']/);
-  assert.match(source, /if \(boxSelect\) \{[\s\S]*?ctx\.viewport\.pause = true;[\s\S]*?e\.preventDefault\(\);[\s\S]*?e\.stopImmediatePropagation\(\)/);
-  assert.match(source, /gestureEnd\.mode === 'box-select'[\s\S]*?ctx\.viewport\.pause = false/);
+  assert.match(source, /if \(boxSelect\) \{[\s\S]*?pauseViewportForGesture\(e\.pointerType\);[\s\S]*?e\.preventDefault\(\);[\s\S]*?e\.stopImmediatePropagation\(\)/);
+  assert.match(source, /gestureEnd\.mode === 'box-select'[\s\S]*?restoreGestureViewport\(\)/);
   assert.match(source, /canvas\.addEventListener\("pointercancel"/);
   assert.match(source, /gestureEnd\.targetNodeId[\s\S]*?visibleNodes\(\)\.find[\s\S]*?lockedNode\.x, lockedNode\.y/);
-  assert.match(source, /handleTap\(x, y, lockedNode\?\.id\)/);
+  assert.match(source, /handleTap\(x, y, lockedNode\?\.id, e\.pointerType === 'touch'\)/);
   assert.match(source, /const onPointerUp = \(e: PointerEvent\)[\s\S]*?window\.addEventListener\("pointerup", onPointerUp, \{ capture: true \}\)/);
   assert.match(styles, /canvas \{\s*touch-action: none;/);
 });
@@ -402,7 +416,7 @@ test('save flow only clears dirty tabs after a successful frozen write', async (
   const source = await readFile(path.join(root, 'src', 'main.ts'), 'utf8');
   assert.match(source, /const snapshot = serializeGraphSnapshot\(runtime\.graph, settings\);[\s\S]*?runtime\.enqueueSave\(snapshot, savedSnapshot => writeGraphSnapshot/);
   assert.match(source, /result\.saved && result\.current && generation === runtime\.saveGeneration && runtime\.markSaved\(result\.revision\)/);
-  assert.match(source, /const result = await targetAdapter\.writeFile\(fileName, snapshot\)[\s\S]*?recovery\.writeSnapshot\(snapshot\) && recovery\.markUnsynced\(\)/);
+  assert.match(source, /targetAdapter\.writeFile\(fileName, snapshot\)[\s\S]*?recovery\.writeSnapshot\(latestDraft\) && recovery\.markUnsynced\(\)/);
   assert.match(source, /clearTransientCategoryVisuals\(parsed\)/);
   assert.match(source, /clearBlobLayer\(pixi\)/);
   assert.match(source, /clearBlobLayer\(pixi1\)/);
@@ -411,9 +425,9 @@ test('save flow only clears dirty tabs after a successful frozen write', async (
   assert.match(source, /onBeforeClose/);
   assert.match(source, /function clearPaneLayout\(pane: Pick<PaneState, 'layout' \| 'pixi' \| 'activeMode' \| 'structureBoundaryShapes' \| 'hoverStructureId' \| 'membershipDragPreview' \| 'membershipDragSession'>\)/);
   assert.match(source, /clearMembershipDragPreview\(pane\);\s*pane\.layout\.clear\(\);\s*pane\.activeMode = 'auto';\s*clearPaneStructureBoundaries\(pane\)[\s\S]*?clearBlobLayer\(pane\.pixi\)/);
-  assert.match(source, /async function loadGraphData\(fileName: string\) \{\s*exitStructureForPane\(pane0 as unknown as PaneState\);\s*clearPaneStructureBoundaries\(pane0 as unknown as PaneState\);\s*sharedState\.hoverNodeId = null;\s*sharedState\.focusHoverNodeId = null;\s*clearPaneLayout\(pane0\)/);
-  assert.match(source, /async function loadGraphForPane\(pane: PaneState, fileName: string\) \{\s*exitStructureForPane\(pane\);\s*clearPaneStructureBoundaries\(pane\);\s*sharedState\.hoverNodeId = null;\s*sharedState\.focusHoverNodeId = null;\s*clearPaneLayout\(pane\)/);
-  assert.match(source, /if \(isCardMode && st\.layout\.current\) st\.layout\.update\(\);\s*const structureProjection = st\.structureView[\s\S]*?: getStructureProjection\(graph\);\s*const nodes = isCardMode/);
+  assert.match(source, /async function loadGraphData\([^)]*\) \{\s*exitStructureForPane\(pane0 as unknown as PaneState\);\s*clearPaneStructureBoundaries\(pane0 as unknown as PaneState\);\s*sharedState\.hoverNodeId = null;\s*sharedState\.focusHoverNodeId = null;\s*clearPaneLayout\(pane0\)/);
+  assert.match(source, /async function loadGraphForPane\([^)]*\) \{\s*exitStructureForPane\(pane\);\s*clearPaneStructureBoundaries\(pane\);\s*sharedState\.hoverNodeId = null;\s*sharedState\.focusHoverNodeId = null;\s*clearPaneLayout\(pane\)/);
+  assert.match(source, /if \(isCardMode && st\.layout\.current\) st\.layout\.update\(\);\s*const structureProjection = st\.structureView[\s\S]*?: getStructureProjection\(graph\);[\s\S]{0,600}?const nodes = isCardMode \? structureProjection\.nodes/);
   assert.doesNotMatch(source, /let cardGridCtrl/);
   assert.match(source, /targetPane\.layout\.set\(controller\)/);
   assert.match(source, /const scheduleSaveForPane = \(pane: PaneState\)/);
@@ -448,7 +462,6 @@ test('interface keeps low-frequency tools and appearance settings off the canvas
   assert.match(source, /const bottom = 4/);
   assert.match(styles, /\.fg-appearance-content \{[\s\S]*?width:min\(360px, calc\(100vw - 16px\)\)/);
   assert.match(styles, /\.fg-toolbar-popover \{\s*position:fixed/);
-  assert.match(source, /calculateToolbarPopoverPosition\([\s\S]*?window\.innerWidth/);
   assert.match(styles, /@media \(max-width: 720px\)/);
 });
 
@@ -457,12 +470,10 @@ test('interface regressions keep panel controls usable and inactive tab close is
   const sidebar = await readFile(path.join(root, 'src', 'ui-sidebar.ts'), 'utf8');
   const tabs = await readFile(path.join(root, 'src', 'ui-tabs.ts'), 'utf8');
   const styles = await readFile(path.join(root, 'index.html'), 'utf8');
-  const fileSystem = await readFile(path.join(root, 'src', 'file-system.ts'), 'utf8');
   const editPanel = await readFile(path.join(root, 'src', 'ui-edit.ts'), 'utf8');
 
-  assert.match(main, /setupToolbarDropdowns\(\[/);
+  assert.match(main, /setupToolbarDropdowns\(toolbarPanels, \{[\s\S]*?getPane: \(\) => focusedPaneState\(\)\.canvasContainer/);
   assert.match(main, /layoutPopover\.appendChild\(modeRow\)/);
-  assert.match(main, /summary\.setAttribute\('aria-expanded', String\(details\.open\)\)/);
   assert.doesNotMatch(main, /rightRail|appearanceBtn|modeCollapsed/);
   assert.match(sidebar, /presetHeader = document\.createElement\('button'\)/);
   assert.match(sidebar, /callbacks\.onApplyPreset\?\.\(''\)/);
@@ -470,10 +481,9 @@ test('interface regressions keep panel controls usable and inactive tab close is
   assert.match(tabs, /closeBtn\.onpointerdown = \(e\) => e\.stopPropagation\(\)/);
   assert.match(styles, /\.fg-mode-switcher \{[\s\S]*?flex-wrap:wrap/);
   assert.match(styles, /\.fg-status-line \{[\s\S]*?right:82px !important;/);
-  assert.match(fileSystem, /const wrote = await writeGraphFile\(newPath, data, h\);\s*if \(!wrote\) return false;\s*\/\/ 删除旧文件/);
   assert.doesNotMatch(editPanel, /const \{ graph,/);
-  assert.match(editPanel, /const fillNode = \(id: string\) => \{[\s\S]*?const n = ctx\.graph\.nodes\.find/);
-  assert.match(editPanel, /const fillNode = \(id: string\) => \{\s*propertyEdit = null;\s*nodeTextEditor\.end\(\);/);
+  assert.match(editPanel, /const fillNode = \(id: string[^\n]*\) => \{[\s\S]*?const n = ctx\.graph\.nodes\.find/);
+  assert.match(editPanel, /const fillNode = \(id: string[^\n]*\) => \{\s*propertyEdit = null;\s*nodeTextEditor\.end\(\);/);
 });
 
 test('mobile toolbar routes focused-pane commands and keeps touch state synchronized', async () => {
@@ -515,8 +525,9 @@ test('mobile toolbar routes focused-pane commands and keeps touch state synchron
   assert.match(main, /if \(coordinateLayoutModes\.has\(mode\)\) layoutPane\?\.simManager\?\.initStatic\(\)/);
   assert.match(main, /getVisibleNodes: \(\) => coordinateLayoutModes\.has\(pi\.activeMode\)[\s\S]*?getStructureProjection\(scopedPaneGraph\(pi\)\)\.nodes/);
   assert.match(main, /const hasPaneOwnedMotion = coordinateLayoutModes\.has\(pi\.activeMode\)/);
-  assert.match(main, /if \(!hasPaneOwnedMotion && !isShared && focusedPaneIndex !== i \+ 1 && frameCount % 4 !== 0\) continue/);
-  assert.match(main, /if \(!hasPaneOwnedMotion && !isShared && focusedPaneIndex !== i \+ 1 && s && s\.alpha\(\) < 0\.01\) continue/);
+  assert.match(main, /const needsUpdate = changedReferencePanes\.has\(pi\) \|\| hasPaneOwnedMotion \|\| isShared \|\| focusedPaneIndex === i \+ 1/);
+  assert.match(main, /if \(!needsUpdate && frameCount % 4 !== 0\) continue/);
+  assert.match(main, /if \(!needsUpdate && s && s\.alpha\(\) < 0\.01\) continue/);
   const mobileCallbacks = main.slice(
     main.indexOf('const mobileToolbar = createMobileToolbar({'),
     main.indexOf('appShell.appendChild(mobileToolbar.element)')

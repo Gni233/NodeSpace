@@ -8,6 +8,23 @@ export interface ScreenNode {
 
 export const WORKBENCH_MORPH_DURATION = 300;
 
+export function watchWorkbenchEntryInterruption(layer: HTMLElement, finishDeparture: () => void, returnSignal?: AbortSignal): AbortController {
+  const events = new AbortController();
+  const { signal } = events;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const stop = () => {
+    events.abort();
+    for (const animation of layer.getAnimations({ subtree: true })) animation.cancel();
+    layer.remove();
+    finishDeparture();
+  };
+  window.addEventListener('resize', stop, { signal });
+  reducedMotion.addEventListener('change', stop, { signal });
+  returnSignal?.addEventListener('abort', stop, { signal });
+  if (reducedMotion.matches || returnSignal?.aborted) stop();
+  return events;
+}
+
 export function interpolateWorkbenchNode(start: ScreenNode, target: ScreenNode, progress: number): ScreenNode {
   if (progress >= 1) return target;
   return {
@@ -23,14 +40,16 @@ export function animateWorkbenchCoverNodes(
   layer: HTMLElement,
   surface: HTMLElement,
   cover: WorkbenchCover | undefined,
-  destination: (id: string) => ScreenNode | null,
-  expansion: Animation,
+  canvasNode: (id: string) => ScreenNode | null,
+  clock: Animation,
+  returning = false,
 ): Promise<void> | null {
-  const preview = surface.querySelector<SVGSVGElement>('.ns-home-cover-map');
+  const print = surface.querySelector<SVGElement>('.ns-print-artwork');
+  const preview = print?.ownerSVGElement ?? surface.querySelector<SVGSVGElement>('.ns-home-cover-map');
   const matrix = preview?.getScreenCTM();
   if (!cover || !preview || !matrix) return null;
 
-  const originalCircles = [...preview.querySelectorAll('circle')];
+  const originalCircles = [...preview.querySelectorAll<SVGCircleElement>(print ? '.ns-print-motion-anchors circle' : 'circle')];
   if (originalCircles.length !== cover.points.length) return null;
   const { left, top } = layer.getBoundingClientRect();
   const { a, b, c, d, e, f } = matrix;
@@ -48,7 +67,7 @@ export function animateWorkbenchCoverNodes(
     circle.setAttribute('fill', getComputedStyle(original).fill);
     return { id, start, circle, position: start, opacity: 1 };
   });
-  if (!tracks.some(track => track.id !== null && destination(track.id))) return null;
+  if (!tracks.some(track => track.id !== null && canvasNode(track.id))) return null;
 
   const byId = new Map(tracks.flatMap(track => track.id === null ? [] : [[track.id, track] as const]));
   const map = document.createElementNS(svgNamespace, 'svg');
@@ -66,15 +85,17 @@ export function animateWorkbenchCoverNodes(
   for (const track of tracks) map.append(track.circle);
   const edgeOpacity = Number(lineStyle?.opacity ?? .43);
   const paint = (progress: number) => {
+    const printFade = print ? Math.min(1, progress * 3) : 1;
+    if (print) print.style.opacity = String(1 - printFade);
     for (const track of tracks) {
-      const target = track.id === null ? null : destination(track.id);
+      const target = track.id === null ? null : canvasNode(track.id);
       track.position = target ? interpolateWorkbenchNode(track.start, target, progress) : track.start;
       track.opacity = target ? 1 : 1 - progress;
       const { x, y, radius } = track.position;
       track.circle.setAttribute('cx', String(x - left));
       track.circle.setAttribute('cy', String(y - top));
       track.circle.setAttribute('r', String(radius));
-      track.circle.setAttribute('opacity', String(track.opacity));
+      track.circle.setAttribute('opacity', String(track.opacity * printFade));
     }
     for (const { line, source, target } of edges) {
       line.setAttribute('x1', String(source.position.x - left));
@@ -84,14 +105,24 @@ export function animateWorkbenchCoverNodes(
       line.setAttribute('opacity', String(edgeOpacity * Math.min(source.opacity, target.opacity)));
     }
   };
-  paint(0);
+  paint(returning ? 1 : 0);
   layer.append(map);
-  preview.style.visibility = 'hidden';
+  if (!print) preview.style.visibility = 'hidden';
+  const reducedMotion = returning ? matchMedia('(prefers-reduced-motion: reduce)') : undefined;
   return new Promise(resolve => {
     const frame = () => {
       if (!layer.isConnected) { resolve(); return; }
-      const time = Math.min(1, Math.max(0, Number(expansion.currentTime ?? 0) / WORKBENCH_MORPH_DURATION));
-      paint(1 - (1 - time) ** 3);
+      if (reducedMotion?.matches) {
+        for (const animation of layer.getAnimations({ subtree: true })) {
+          if (animation.playbackRate && Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.finish();
+        }
+        paint(returning ? 0 : 1);
+        resolve();
+        return;
+      }
+      const time = Math.min(1, Math.max(0, Number(clock.currentTime ?? 0) / WORKBENCH_MORPH_DURATION));
+      const eased = clock.effect?.getComputedTiming().progress ?? (1 - (1 - time) ** 3);
+      paint(returning ? 1 - eased : eased);
       if (time < 1) requestAnimationFrame(frame);
       else resolve();
     };

@@ -181,12 +181,12 @@ interface StorageLike {
 const VIEWPORT_MEMORY_KEY = 'fg-vault-space-viewports-v1';
 const MAX_VIEWPORTS = 160;
 
-export class VaultViewportMemory {
-  constructor(private readonly storage: StorageLike) {}
+export class ViewportMemory {
+  constructor(private readonly storage: StorageLike, private readonly storageKey: () => string) {}
 
   private read(): Record<string, VaultViewportState> {
     try {
-      const value = JSON.parse(this.storage.getItem(VIEWPORT_MEMORY_KEY) || '{}');
+      const value = JSON.parse(this.storage.getItem(this.storageKey()) || '{}');
       return value && typeof value === 'object' ? value : {};
     } catch {
       return {};
@@ -194,26 +194,59 @@ export class VaultViewportMemory {
   }
 
   load(tabId: string): VaultViewportState | null {
-    if (!isVaultLocationTabId(tabId)) return null;
     const state = this.read()[tabId];
     return state && Number.isFinite(state.centerX) && Number.isFinite(state.centerY)
       && Number.isFinite(state.scale) && state.scale > 0 ? state : null;
   }
 
+  moveSpace(oldTabId: string, newTabId: string): void {
+    if (!oldTabId || !newTabId || oldTabId === newTabId) return;
+    const values = this.read();
+    const moved: Record<string, VaultViewportState> = {};
+    let changed = false;
+    for (const [key, state] of Object.entries(values)) {
+      let address: unknown;
+      try { address = JSON.parse(key); } catch { continue; }
+      if (!Array.isArray(address) || address.length !== 2 || !Number.isSafeInteger(address[0]) || address[0] < 0) continue;
+      const [paneIndex, tabId] = address;
+      if (tabId !== oldTabId && tabId !== newTabId) continue;
+      delete values[key];
+      changed = true;
+      if (tabId === oldTabId) moved[JSON.stringify([paneIndex, newTabId])] = state;
+    }
+    if (!changed) return;
+    try { this.storage.setItem(this.storageKey(), JSON.stringify({ ...values, ...moved })); } catch {}
+  }
+
   save(tabId: string, state: Omit<VaultViewportState, 'touchedAt'>): void {
-    if (!isVaultLocationTabId(tabId) || !Number.isFinite(state.centerX)
+    if (!tabId || !Number.isFinite(state.centerX)
       || !Number.isFinite(state.centerY) || !Number.isFinite(state.scale) || state.scale <= 0) return;
     const values = this.read();
+    const scale = Math.max(0.05, Math.min(8, state.scale));
+    const previous = values[tabId];
+    if (previous?.centerX === state.centerX && previous.centerY === state.centerY && previous.scale === scale) return;
     values[tabId] = {
       centerX: state.centerX,
       centerY: state.centerY,
-      scale: Math.max(0.05, Math.min(8, state.scale)),
+      scale,
       touchedAt: Date.now(),
     };
     const trimmed = Object.fromEntries(Object.entries(values)
       .filter((entry): entry is [string, VaultViewportState] => Boolean(entry[1] && typeof entry[1] === 'object'))
       .sort((left, right) => right[1].touchedAt - left[1].touchedAt)
       .slice(0, MAX_VIEWPORTS));
-    try { this.storage.setItem(VIEWPORT_MEMORY_KEY, JSON.stringify(trimmed)); } catch {}
+    try { this.storage.setItem(this.storageKey(), JSON.stringify(trimmed)); } catch {}
+  }
+}
+
+export class VaultViewportMemory extends ViewportMemory {
+  constructor(storage: StorageLike) { super(storage, () => VIEWPORT_MEMORY_KEY); }
+
+  override load(tabId: string): VaultViewportState | null {
+    return isVaultLocationTabId(tabId) ? super.load(tabId) : null;
+  }
+
+  override save(tabId: string, state: Omit<VaultViewportState, 'touchedAt'>): void {
+    if (isVaultLocationTabId(tabId)) super.save(tabId, state);
   }
 }

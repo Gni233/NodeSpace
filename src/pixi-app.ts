@@ -1,4 +1,4 @@
-import { Application, Container, Graphics, Rectangle } from 'pixi.js';
+import { Application, Container, Graphics, Rectangle, Texture } from 'pixi.js';
 import type { MagnifierCaptureRegion } from './canvas-magnifier';
 import { Viewport } from 'pixi-viewport';
 
@@ -29,6 +29,20 @@ export function clearBlobLayer(layers: Pick<PixiLayers, 'blobLayer' | 'blobLayer
   layers.blobLayer.removeChildren();
   layers.blobLayerGfx = null;
   layers.blobLayer.visible = false;
+}
+
+/** Shared white falloff, tinted and sized independently for each node. */
+export function createNodeGlowTexture(): Texture {
+  const canvas = document.createElement('canvas');
+  const center = 64;
+  canvas.width = canvas.height = center * 2;
+  const ctx = canvas.getContext('2d')!;
+  const gradient = ctx.createRadialGradient(center, center, 0, center, center, center - 2);
+  const stops = [[0, 1], [.25, .96], [.43, .76], [.6, .46], [.75, .18], [.89, .03], [1, 0]];
+  for (const [offset, alpha] of stops) gradient.addColorStop(offset, `rgba(255, 255, 255, ${alpha})`);
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  return Texture.from(canvas);
 }
 
 export async function createPixiApp(container: HTMLElement): Promise<PixiLayers> {
@@ -83,7 +97,8 @@ export async function createPixiApp(container: HTMLElement): Promise<PixiLayers>
   const structureLayer = new Container({ label: 'structure-boundaries' });
   const edgeLayer = new Container({ label: 'edges' });
   const blobLayer = new Container({ label: 'blobs' });
-  const nodeLayer = new Container({ label: 'nodes' });
+  // Rebuilding the visible node list must not also rebuild the edge buffers.
+  const nodeLayer = new Container({ label: 'nodes', isRenderGroup: true });
   const labelLayer = new Container({ label: 'labels' });
 
   viewport.addChild(gridLayer);

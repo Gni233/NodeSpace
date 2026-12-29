@@ -77,6 +77,16 @@ export function createSimManager(
       excludeNodeIds: getExcludeNodeIds(),
       onTick: wrappedTick
     });
+    if (graph.settings?.forceLayoutPaused) {
+      const paused = simulation.stop().alpha(0).alphaTarget(0);
+      const restart = paused.restart.bind(paused);
+      paused.restart = () => {
+        if (!graph.settings?.forceLayoutPaused) return restart();
+        onTick();
+        return paused;
+      };
+      return;
+    }
     simulation
       .alpha(1)
       .alphaTarget(getAlphaTarget())

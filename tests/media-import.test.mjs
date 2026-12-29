@@ -11,6 +11,7 @@ const url = source => `data:text/javascript;base64,${Buffer.from(source).toStrin
 const orderUrl = url(compile(await readFile(new URL('../src/node-order.ts', import.meta.url), 'utf8')));
 const order = await import(orderUrl);
 const media = await import(mediaImportModuleUrl);
+const { captureGraphLease } = await import(url(compile(await readFile(new URL('../src/pane-lease.ts', import.meta.url), 'utf8'))));
 const { prepareGraphCopy } = await import(graphCopyModuleUrl);
 const { createMediaTextEditor } = await import(url(compile(await readFile(new URL('../src/media-text-editor.ts', import.meta.url), 'utf8'))));
 const structures = await import(url(compile((await readFile(new URL('../src/structure-nodes.ts', import.meta.url), 'utf8'))
@@ -45,11 +46,11 @@ function fixture() {
   owner.runtime.canInteract = () => !owner.blocked;
   state.canMutateCanvasPane = closure('canMutateCanvasPane', state);
   state.commitCreatedPaneNodes = closure('commitCreatedPaneNodes', state);
-  const session = () => media.createMediaImportSession(owner, {
+  const session = placement => media.createMediaImportSession(owner, {
     getGraph: state.paneRuntimeGraph, canMutate: state.canMutateCanvasPane,
     getContextKey: pane => pane.structureView?.structureId ?? null,
     getOrigin: pane => pane.origin, commit: state.commitCreatedPaneNodes,
-  });
+  }, placement);
   return { state, owner, session };
 }
 
@@ -69,6 +70,158 @@ test('a batch imports into the original third pane with one undo and unique iden
   assert.equal(owner.runtime.undoManager.canUndo(), false);
   assert.equal(owner.runtime.undoManager.redo(graph), true); assert.equal(graph.nodes.length, 4);
   assert.equal(state.primaryRuntime.undoManager.canUndo(), false);
+});
+
+test('a canvas drop retains its captured positions and grid as existing node pins', () => {
+  const { owner, session } = fixture();
+  const placement = { x: -60, y: 120, fixed: true, gridStep: 60 };
+  const pending = session(placement);
+  placement.y = 300;
+  const created = pending.add([source(), source('照片.md')]);
+  assert.deepEqual(created.map(({ x, y, fx, fy, fixed }) => [x, y, fx, fy, fixed]), [
+    [-60, 120, -60, 120, true], [0, 120, 0, 120, true],
+  ]);
+  assert.equal(owner.runtime.undoManager.undo(owner.runtime.graph), true);
+  assert.deepEqual(owner.runtime.graph, empty());
+  assert.equal(owner.runtime.undoManager.canUndo(), false);
+});
+
+test('showing a batch frames only its original live nodes in the captured pane', () => {
+  const { state, owner } = fixture();
+  const views = [];
+  Object.assign(state, {
+    adapter: {}, paneRuntime: pane => pane.runtime, paneGraphLoads: new WeakMap(),
+    extraPanes: [owner], captureGraphLease,
+    createMediaImportSession: media.createMediaImportSession, canvasMediaImportAvailable: state.canMutateCanvasPane,
+    createImportedImageBatch: media.createImportedImageBatch, recentImageBatches: new WeakMap(), refreshMediaReaderNavigation() {},
+    scopedPaneGraph: state.paneRuntimeGraph, coordinateLayoutModes: new Set(['tree']),
+    SemanticLayoutController: class {}, workbenchHome: { element: { open: false } },
+    canvasHitVisibility: new WeakMap(), switchFocusedPane() {}, focusPaneCanvas() {},
+    FIT_ALL_DURATION: 250, matchMedia: () => ({ matches: false }),
+    fitPaneNodes: (pane, nodes) => views.push({ pane, ids: nodes.map(node => node.id) }),
+  });
+  owner.activeMode = 'tree';
+  owner.layout = {};
+  state.readPaneGraphIdentity = closure('readPaneGraphIdentity', state);
+  const capture = closure('captureMediaImport', state);
+  const session = capture(owner);
+  state.focused = {};
+  const batch = session.add([source(), source('下一件.md')]);
+  assert.equal(batch.length, 2);
+  session.revealBatch(batch);
+  assert.deepEqual(views, [{ pane: owner, ids: batch.map(node => node.id) }]);
+  owner.runtime.graph.nodes = batch.map(node => ({ ...node }));
+  session.revealBatch(batch);
+  owner.runtime.graph.nodes = batch;
+  const pending = capture(owner);
+  state.paneGraphLoads.set(owner, Symbol('same file, fresh load'));
+  session.revealBatch(batch);
+  assert.equal(views.length, 1);
+  assert.deepEqual(pending.add([source()]), []);
+  assert.deepEqual(owner.runtime.graph.nodes, batch);
+});
+
+test('batch drop folds into ordered columns near the lower right and respects the snapped frame', () => {
+  const base = { count: 5, anchor: { x: 460, y: 391 }, frame: { left: 17, right: 475, top: 35, bottom: 421 },
+    spacing: { x: 170, y: 80 }, gridStep: 30, allowTwoColumns: true };
+  const positions = layout => media.planMediaDropPositions(layout).map(({ x, y }) => [x, y]);
+  assert.deepEqual(positions(base), [[270,240], [450,240], [270,330], [450,330], [270,420]]);
+  assert.deepEqual(positions({ ...base, allowTwoColumns: false }), [[450,60], [450,150], [450,240], [450,330], [450,420]]);
+  assert.deepEqual(positions({ ...base, count: 2, frame: { ...base.frame, right: 198 } }), [[180,330], [180,420]]);
+});
+
+test('a mixed file drop keeps the preview slots of importable sources and one undo entry', async () => {
+  const files = [new File(['a'], '甲.md'), new File(['binary'], '跳过.exe'), new File(['b'], '乙.md')];
+  const { sources, unsupported } = await media.readBrowserMediaSources(files);
+  assert.deepEqual(unsupported, ['跳过.exe']);
+  const { owner, session } = fixture();
+  const positions = [{ x: 10, y: 15 }, { x: 110, y: 15 }, { x: 10, y: 115 }];
+  const captured = session({ x: 10, y: 15, fixed: true, positions });
+  positions[2].y = -600;
+  const created = captured.add(sources);
+  assert.deepEqual(created.map(({ label, x, y }) => [label, x, y]), [['甲.md', 10, 15], ['乙.md', 10, 115]]);
+  assert.equal(owner.runtime.undoManager.undo(owner.runtime.graph), true);
+  assert.deepEqual(owner.runtime.graph, empty());
+  assert.equal(owner.runtime.undoManager.canUndo(), false);
+});
+
+test('dropping directories leaves the destination alone and keeps mixed file preview slots', async () => {
+  const source = (await readFile(new URL('../src/media-drop.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
+  const element = () => ({ append() {}, appendChild() {}, setAttribute() {} });
+  const document = Object.assign(new EventTarget(), { createElement: element });
+  const host = Object.assign(new EventTarget(), element());
+  const toasts = [];
+  const bind = new Function('document', 'window', 'showToast', 'planMediaDropPositions',
+    `${compile(source)}\nreturn bindCanvasMediaDrop;`)(
+    document, new EventTarget(), message => toasts.push(message), media.planMediaDropPositions,
+  );
+  const owner = {};
+  const placements = [];
+  bind(host, () => ({
+    owner, exact: true, chromeInsets: () => ({ top: 0, bottom: 0 }),
+    canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 900, height: 700 }) },
+    viewport: { screenWidth: 900, screenHeight: 700, toWorld: (x, y) => ({ x, y }), toScreen: (x, y) => ({ x, y }) },
+  }), (target, files, placement) => placements.push({ target, files, placement }));
+  const folder = new File([], '目录.jpg', { type: 'image/jpeg' });
+  const first = new File(['a'], '横幅.svg', { type: 'image/svg+xml' });
+  const last = new File(['b'], '竖幅.svg', { type: 'image/svg+xml' });
+  const drop = (files, directory) => {
+    const event = new Event('drop', { cancelable: true });
+    const items = [{ kind: 'string' }, ...files.map(file => ({
+      kind: 'file', webkitGetAsEntry: () => ({ isDirectory: file === directory }),
+    }))];
+    Object.assign(event, { clientX: 650, clientY: 470, dataTransfer: { files, items, types: ['Files'] } });
+    host.dispatchEvent(event);
+  };
+
+  drop([folder], folder);
+  assert.equal(placements.length, 0);
+  assert.deepEqual(toasts, ['请拖入文件夹里的附件']);
+  drop([first, folder, last]);
+  drop([first, folder, last], folder);
+  const [allFiles, mixed] = placements;
+  assert.equal(mixed.target, owner);
+  assert.deepEqual(mixed.files, [first, last]);
+  assert.deepEqual(mixed.placement.positions, [allFiles.placement.positions[0], allFiles.placement.positions[2]]);
+});
+
+test('a recent image batch keeps live image identity and import order through removal', () => {
+  const graph = empty();
+  const head = { id: 'a', mediaType: 'image' };
+  const middle = { id: 'b', mediaType: 'image' };
+  const tail = { id: 'c', mediaType: 'image' };
+  const note = { id: 'd', mediaType: 'md' };
+  graph.nodes.push(head, note, middle, tail);
+  assert.equal(media.createImportedImageBatch(graph, [head, note]), undefined);
+  const batch = media.createImportedImageBatch(graph, [head, note, middle, tail]);
+  assert.deepEqual(batch.read(graph, head), { index: 0, count: 3, previous: undefined, next: middle });
+  assert.deepEqual(batch.read(graph, tail), { index: 2, count: 3, previous: middle, next: undefined });
+  assert.equal(batch.read(graph, note), undefined);
+  assert.equal(batch.read({ ...graph }, head), undefined);
+
+  const manager = new UndoManager();
+  manager.pushSnapshot(graph);
+  graph.nodes.splice(graph.nodes.indexOf(middle), 1, { ...middle });
+  assert.deepEqual(batch.read(graph, head), { index: 0, count: 2, previous: undefined, next: tail });
+  assert.equal(batch.read(graph, middle), undefined);
+  tail._dying = true;
+  assert.equal(batch.read(graph, head), undefined);
+  assert.equal(manager.undo(graph), true);
+  assert.equal(batch.read(graph, graph.nodes[0]), undefined);
+});
+
+test('batch sequence counts only readable images and can still reach a picture beyond the viewport', () => {
+  const graph = empty();
+  const head = { id: 'a', mediaType: 'image', x: 0, y: 0 };
+  const folded = { id: 'b', mediaType: 'image', x: 40, y: 50 };
+  const outside = { id: 'c', mediaType: 'image', x: 5000, y: 9000 };
+  graph.nodes.push(head, folded, outside);
+  const batch = media.createImportedImageBatch(graph, graph.nodes);
+  const canRead = node => node !== folded;
+  assert.deepEqual(batch.read(graph, head, canRead), { index: 0, count: 2, previous: undefined, next: outside });
+  assert.deepEqual(batch.read(graph, outside, canRead), { index: 1, count: 2, previous: head, next: undefined });
+  assert.equal(batch.read(graph, folded, canRead), undefined);
 });
 
 test('pending imports reject changed graphs, structure views, closed panes, text edits and read-only projections', () => {

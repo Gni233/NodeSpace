@@ -1,16 +1,18 @@
 import { canvasPoint, hitTestNode, hitTestEdge, hitTestGroup } from "./geometry/hit";
 import type { NodeTitleHitBounds } from './geometry/hit';
-import { closeContextMenu, hasOpenContextMenu, showActionWheel, type ContextMenuItem } from "./ui-contextmenu";
+import { findBoxEdges } from './geometry/box-edge-selection';
+import { closeContextMenu, closeContextMenuForCanvasGesture, hasOpenContextMenu, showActionWheel, type ContextMenuItem } from "./ui-contextmenu";
 import { GraphData } from "./data/storage";
 import { sharedState } from "./shared-state";
 import { PRESET_COLORS, setGraphColorOverride } from "./utils/color";
-import { CanvasGestureState, NodeMembershipDragState } from "./canvas-gesture-state";
+import { CanvasGestureState, NodeMembershipDragState, pauseTouchViewportPan } from "./canvas-gesture-state";
 import { isStructureNode } from './structure-nodes';
 import { semanticEdgePolyline } from './semantic-edge-grammar';
 import { createCanvasMagnifier } from './canvas-magnifier';
 import type { MagnifierCaptureRegion } from './canvas-magnifier';
 import { createNodeNotePreview, type NodeNoteEdit } from './node-note-preview';
 import { getNodeVisualRadius } from './node-radius';
+import type { NodeTitlePointer } from './node-title-caret';
 
 const DRAG_THRESHOLD = 3;
 const TOUCH_DRAG_THRESHOLD = 10;
@@ -42,15 +44,19 @@ export interface EventsContext {
   getLineExpand: () => number;
   /** Curved semantic routes need the same geometry for drawing and hit testing. */
   getSemanticEdgeRouting?: () => boolean;
+  getRenderedEdgeRoute?: (edge: GraphData['edges'][number]) => readonly { x: number; y: number }[] | undefined;
+  getRenderedEdgeCaption?: import('./geometry/hit').EdgeHitTestOptions['captionBounds'];
   getDraggingNode: () => any;       setDraggingNode: (n: any) => void;
   getWasDragged: () => boolean;     setWasDragged: (v: boolean) => void;
   draw: () => void;
   onContextMenu?: (type: 'blank'|'node'|'edge'|'group', id: string|null, x: number, y: number) => void;
-  onTap?: (x: number, y: number, nodeId?: string) => void;
+  onTap?: (x: number, y: number, nodeId?: string, touch?: boolean) => void;
+  onRelationContext?: (x: number, y: number, screenX: number, screenY: number, touch: boolean) => boolean;
   canDoubleClickReadOnlyNode?: (id: string) => boolean;
   isFixedNode?: (id: string) => boolean;
   selectionBox?: HTMLDivElement;
   registerBoxSelectionReader?: (read: () => CanvasBoxSelection) => void;
+  tidySelection?: (ids: readonly string[]) => ContextMenuItem | undefined;
   fixNodes?: (ids: string[]) => boolean | void;
   unfixNodes?: (ids: string[]) => boolean | void;
   triggerSave?: () => void;
@@ -82,7 +88,8 @@ export interface EventsContext {
   // 格点吸附（框选矩形对齐网格）
   getGridSnapEnabled?: () => boolean;
   getGridSp?: () => number;
-  getHiddenNodeIds?: () => Set<string>;
+  getHiddenNodeIds?: () => ReadonlySet<string> | undefined;
+  getHiddenEdges?: () => ReadonlySet<object> | undefined;
   /** True when an expanded structure's ordinary simulation circle is replaced by a boundary. */
   isStructureBoundaryNode?: (id: string) => boolean;
   /** Boundary title anchors used only as persistent-edge endpoints. */
@@ -96,6 +103,9 @@ export interface EventsContext {
   clampNodeDrag?: (id: string, x: number, y: number) => [number, number];
   /** 将框选节点收束为一个结构节点 */
   createStructure?: (ids: string[]) => Promise<void> | void;
+  previewSelection?: (ids: string[]) => ContextMenuItem | undefined;
+  saveSubset?: (ids: readonly string[]) => ContextMenuItem | undefined;
+  pathSelection?: (ids: string[]) => ContextMenuItem | undefined;
   /** Deletes nodes through the runtime-level structure guard and transaction. */
   deleteNodes?: (ids: string[]) => Promise<boolean> | boolean;
   /** Expanded-structure boundary hit test; the interior deliberately returns null. */
@@ -106,8 +116,8 @@ export interface EventsContext {
   onStructureBoundaryTap?: (id: string) => void;
   /** 桌面端双击节点或边界，由调用方决定是否进入结构视图。 */
   onNodeDoubleClick?: (id: string) => void;
-  onNodeTitleTap?: (id: string) => boolean;
-  onNodeTitleDoubleClick?: (id: string) => boolean;
+  onNodeTitleTap?: (id: string, point: NodeTitlePointer) => boolean;
+  onNodeTitleDoubleClick?: (id: string, point: NodeTitlePointer) => boolean;
   beginNodeNoteEdit?: (id: string) => NodeNoteEdit | null;
   /** Pane-private proxies may be selected but cannot be mutated or linked. */
   isReadOnlyNode?: (id: string) => boolean;
@@ -145,9 +155,14 @@ export function setupCanvasEvents(
   };
   const edgeNodes = () => visibleNodes().concat(ctx.getStructureBoundaryEndpoints?.() ?? []);
   const nodeHitOptions = { titleBounds: (node: any, x: number, y: number) => ctx.getNodeTitleBounds?.(node, x, y) };
-  const edgeHitOptions = () => ctx.getSemanticEdgeRouting?.()
-    ? { routePoints: semanticEdgePolyline }
-    : undefined;
+  const edgeHitOptions = () => ({
+    preferredEdge: graph.edges[getSelEdge() ?? -1],
+    captionBounds: ctx.getRenderedEdgeCaption,
+    captionPadding: 3 / (ctx.getTransform?.().k || 1),
+    renderedRoute: ctx.getRenderedEdgeRoute,
+    routePoints: ctx.getSemanticEdgeRouting?.() ? semanticEdgePolyline : undefined,
+    hiddenEdges: ctx.getHiddenEdges?.(),
+  });
 
   const toWorldPos = (e: { clientX: number; clientY: number }): [number, number] => {
     const rect = canvas.getBoundingClientRect();
@@ -211,10 +226,28 @@ export function setupCanvasEvents(
     }, NOTE_PREVIEW_DELAY);
   };
   canvas.addEventListener('wheel', hideNotePreview, { passive: true });
-  window.addEventListener('blur', hideNotePreview);
 
   let downPoint: [number, number] | null = null;
   const pointerGesture = new CanvasGestureState();
+  let resumeViewport: (() => void) | undefined;
+  const pauseViewportForGesture = (pointerType: string) => {
+    const viewport = ctx.viewport;
+    if (!viewport) return;
+    if (pointerType === 'touch' && viewport.plugins) {
+      resumeViewport = pauseTouchViewportPan(viewport);
+    } else {
+      const wasPaused = viewport.pause;
+      viewport.pause = true;
+      resumeViewport = () => { viewport.pause = wasPaused; };
+    }
+  };
+  const restoreGestureViewport = () => {
+    resumeViewport?.();
+    resumeViewport = undefined;
+  };
+  const releaseGestureCapture = (pointerId: number) => {
+    if (canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture(pointerId);
+  };
   const membershipDrag = new NodeMembershipDragState();
   const nodeDragKind = (node: { id: string }) => {
     if (!ctx.isReadOnlyNode?.(node.id)) return 'editable';
@@ -256,9 +289,10 @@ export function setupCanvasEvents(
   };
 
   // --- 右键拖拽连线状态 ---
+  let rightPointerId: number | null = null;
   let rightDragSource: string | null = null;
   let rightDragged = false;
-  let suppressContextMenu = false; // 拖拽连线期间 + 松手后下一帧抑制右键菜单
+  let suppressContextMenu = false;
   const canGrowBranchAt = (x: number, y: number, clientX: number, clientY: number): boolean => {
     if (!downPoint || !ctx.onCreateLinkedNode) return false;
     const rect = canvas.getBoundingClientRect();
@@ -268,37 +302,41 @@ export function setupCanvasEvents(
       && clientY >= rect.top && clientY <= rect.bottom
       && !ctx.hitStructureBoundary?.(x, y);
   };
-  const cancelRightDragLink = () => {
+  const finishRightGesture = () => {
+    const pointerId = rightPointerId;
+    if (pointerId === null) return;
+    rightPointerId = null;
+    if (rightDragSource) sharedState.rightDragLink = null;
     rightDragSource = null;
     rightDragged = false;
-    sharedState.rightDragLink = null;
+    if (isBoxSelecting && ctx.selectionBox) ctx.selectionBox.style.display = 'none';
+    isBoxSelecting = false;
+    boxStart = null;
     suppressContextMenu = true;
-    lastBoxUpTime = Date.now();
+    lastRightGestureEnd = Date.now();
     downPoint = null;
-    if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
+    restoreGestureViewport();
+    releaseGestureCapture(pointerId);
     canvas.style.cursor = 'grab';
-    draw();
   };
-  const onCancelLinkKey = (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || !rightDragSource) return;
-    cancelRightDragLink();
-    event.preventDefault();
-    event.stopImmediatePropagation();
+  const cancelRightGesture = () => {
+    const hadLinkPreview = rightDragSource !== null;
+    finishRightGesture();
+    if (hadLinkPreview) draw();
   };
-  document.addEventListener('keydown', onCancelLinkKey);
 
   // --- 框选状态 ---
   const BOX_MIN_SIZE = 5;
-  let isRightButtonDown = false;
   let isBoxSelecting = false;
   let boxStart: [number, number] | null = null;
-  let lastBoxUpTime = 0;
+  let lastRightGestureEnd = 0;
   let selectedNodeIds: string[] = [];
   let boxSelectionNodes: GraphData['nodes'] | null = null;
   let boxSelectionEdges: GraphData['edges'] | null = null;
   let boxSelectedEdges: CanvasBoxSelection['edges'] = null;
+  const selectedBoxNodeIds = () => boxSelectionNodes === graph.nodes ? selectedNodeIds : [];
   ctx.registerBoxSelectionReader?.(() => ({
-    nodeIds: boxSelectionNodes === graph.nodes ? selectedNodeIds : [],
+    nodeIds: selectedBoxNodeIds(),
     edges: boxSelectionEdges === graph.edges ? boxSelectedEdges : null,
   }));
 
@@ -310,63 +348,44 @@ export function setupCanvasEvents(
     boxSelectedEdges = null;
     return changed;
   };
+  const dismissBoxSelection = () => {
+    closeContextMenu();
+    if (clearBoxSelection()) draw();
+  };
   // 移动端 Pointer 框选
   let pointerBoxStart: [number, number] | null = null;
   // 框选：节点 + 边的命中测试
   const getSelectionInRect = (x1: number, y1: number, x2: number, y2: number) => {
     const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
     const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
-    const rawNodes = getSimulation()?.nodes() || [];
-    const hidden = ctx.getHiddenNodeIds?.() ?? new Set();
-    const selNodes = rawNodes.filter((n: any) =>
-      !hidden.has(n.id) && n.x >= minX && n.x <= maxX && n.y >= minY && n.y <= maxY
+    const nodes = visibleNodes();
+    const selNodes = nodes.filter((n: any) =>
+      n.x >= minX && n.x <= maxX && n.y >= minY && n.y <= maxY
     );
 
-    // 线段与矩形相交检测
-    const segmentIntersectsRect = (ax: number, ay: number, bx: number, by: number): boolean => {
-      // 至少一端在矩形内
-      if ((ax >= minX && ax <= maxX && ay >= minY && ay <= maxY) ||
-          (bx >= minX && bx <= maxX && by >= minY && by <= maxY)) return true;
-      // 与矩形四边求交
-      const lineIntersects = (x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number): boolean => {
-        const d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-        if (Math.abs(d) < 1e-10) return false;
-        const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
-        const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / d;
-        return t >= 0 && t <= 1 && u >= 0 && u <= 1;
-      };
-      return lineIntersects(ax, ay, bx, by, minX, minY, maxX, minY)   // top
-          || lineIntersects(ax, ay, bx, by, maxX, minY, maxX, maxY)   // right
-          || lineIntersects(ax, ay, bx, by, maxX, maxY, minX, maxY)   // bottom
-          || lineIntersects(ax, ay, bx, by, minX, maxY, minX, minY);  // left
-    };
-
-    // 边：线段与框相交即选中（用全量节点做端点坐标查找）
-    const selEdges: { edge: any; idx: number }[] = [];
-    ctx.graph.edges.forEach((e: any, idx: number) => {
-      const src = typeof e.source === 'object' ? e.source.id : e.source;
-      const tgt = typeof e.target === 'object' ? e.target.id : e.target;
-      const sn = rawNodes.find((n: any) => n.id === src);
-      const tn = rawNodes.find((n: any) => n.id === tgt);
-      if (sn && tn && segmentIntersectsRect(sn.x, sn.y, tn.x, tn.y)) {
-        selEdges.push({ edge: e, idx });
-      }
-    });
-    return { nodes: selNodes, edges: selEdges };
+    const endpoints = ctx.getRenderedEdgeRoute ? [] : nodes.concat(ctx.getStructureBoundaryEndpoints?.() ?? []);
+    const edges = findBoxEdges({ left: minX, top: minY, right: maxX, bottom: maxY }, graph.edges, endpoints, edgeHitOptions());
+    return { nodes: selNodes, edges };
   };
 
   const showBoxMenu = (selNodes: any[], selEdges: { edge: any; idx: number }[], clientX: number, clientY: number) => {
-    clearBoxSelection();
+    closeContextMenu();
+    const replacedSelection = clearBoxSelection();
     // 仅选中一根边、无节点 → 直接进编辑栏
     if (selNodes.length === 0 && selEdges.length === 1) {
       const index = selEdges[0].idx;
       ctx.setSelEdge?.(index);
-      if (ctx.isReadOnlyEdge?.(index)) ctx.onReadOnlySelection?.('edge');
+      const readOnly = ctx.isReadOnlyEdge?.(index);
+      if (readOnly) ctx.onReadOnlySelection?.('edge');
       else ctx.fillEdge?.(index);
+      if (replacedSelection && (readOnly || !ctx.fillEdge)) draw();
       return;
     }
     // 无节点且无边不弹菜单
-    if (selNodes.length === 0 && selEdges.length === 0) return;
+    if (selNodes.length === 0 && selEdges.length === 0) {
+      if (replacedSelection) draw();
+      return;
+    }
     const ids = selNodes.map((n: any) => n.id);
     const selectedIds = new Set(ids);
     const selectedGraphNodes = graph.nodes;
@@ -380,6 +399,14 @@ export function setupCanvasEvents(
     const unfixedCount = selNodes.length - fixedCount;
     const items: ContextMenuItem[] = [];
     if (selNodes.length > 0) {
+      const path = ctx.pathSelection?.(ids);
+      if (path) items.push(path);
+      const preview = ctx.previewSelection?.(ids);
+      if (preview) items.push(preview);
+      const saveSubset = ctx.saveSubset?.(ids);
+      if (saveSubset) items.push(saveSubset);
+      const tidy = ctx.tidySelection?.(ids);
+      if (tidy) items.push(tidy);
       const mutableIds = ids.filter(id => !ctx.isReadOnlyNode?.(id));
       const hasReadOnlyNodes = mutableIds.length !== ids.length;
       const structureEligible = !hasReadOnlyNodes && ids.length >= 2 && selNodes.every((node: any) => !isStructureNode(node) && !node.structureParentId);
@@ -467,26 +494,30 @@ export function setupCanvasEvents(
     }
     const host = ctx.appShell ?? document.body;
     const { left, top } = host.getBoundingClientRect();
-    showActionWheel(host, clientX - left, clientY - top, items, { label: '选区操作' });
+    showActionWheel(host, clientX - left, clientY - top, items, { label: '选区操作', selectionCanvas: canvas });
   };
 
   // 连接到 sharedState
   const disposeSelectionHandlers = sharedState.registerSelectionHandlers(
-    () => selectedNodeIds,
+    selectedBoxNodeIds,
     () => { if (clearBoxSelection()) draw(); },
     (ids: string[]) => { clearBoxSelection(); boxSelectionNodes = graph.nodes; selectedNodeIds = ids; draw(); },
   );
 
-  const triggerContextMenu = (screenX: number, screenY: number) => {
-    if (clearBoxSelection()) draw();
+  const triggerContextMenu = (screenX: number, screenY: number, touch = false) => {
+    dismissBoxSelection();
     const [cx, cy] = toWorldPos({ clientX: screenX, clientY: screenY });
     const nodes = visibleNodes() || [];
     const n = hitTestNode(cx, cy, nodes, getNodeExpand(), nodeHitOptions);
     if (n) { onAppContextMenu?.('node', n.id, screenX, screenY); return; }
     const structureId = ctx.hitStructureBoundary?.(cx, cy);
     if (structureId) { onAppContextMenu?.('node', structureId, screenX, screenY); return; }
-    const eIdx = hitTestEdge(cx, cy, graph.edges, edgeNodes(), getLineExpand(), edgeHitOptions());
-    if (eIdx !== null) { onAppContextMenu?.('edge', String(eIdx), screenX, screenY); return; }
+    if (ctx.onRelationContext) {
+      if (ctx.onRelationContext(cx, cy, screenX, screenY, touch)) return;
+    } else {
+      const eIdx = hitTestEdge(cx, cy, graph.edges, edgeNodes(), getLineExpand(), edgeHitOptions());
+      if (eIdx !== null) { onAppContextMenu?.('edge', String(eIdx), screenX, screenY); return; }
+    }
     const g = hitTestGroup(cx, cy, graph.groups, nodes);
     if (g) { onAppContextMenu?.('group', g.id, screenX, screenY); return; }
     onAppContextMenu?.('blank', null, screenX, screenY);
@@ -501,13 +532,12 @@ export function setupCanvasEvents(
     if (!targetId || (ctx.isReadOnlyNode?.(targetId) && !ctx.canDoubleClickReadOnlyNode?.(targetId))) return;
     e.preventDefault();
     e.stopPropagation();
-    if (node && ctx.getNodeTitleBounds?.(node, x, y) && ctx.onNodeTitleDoubleClick?.(targetId)) return;
+    if (node && ctx.getNodeTitleBounds?.(node, x, y) && ctx.onNodeTitleDoubleClick?.(targetId, e)) return;
     ctx.onNodeDoubleClick?.(targetId);
   };
   canvas.addEventListener("dblclick", onDoubleClick);
 
-  const handleTap = (x: number, y: number, nodeId?: string) => {
-    clearBoxSelection();
+  const handleTap = (x: number, y: number, nodeId?: string, touch = false) => {
     const nodes = visibleNodes() || [];
     const n = nodeId ? nodes.find((candidate: any) => candidate.id === nodeId) ?? null : hitTestNode(x, y, nodes, getNodeExpand(), nodeHitOptions);
     const structureId = n ? null : ctx.hitStructureBoundary?.(x, y);
@@ -519,7 +549,7 @@ export function setupCanvasEvents(
       return;
     }
     // 如果外部提供了 onTap 回调，使用它（集成编辑面板等）
-    if (ctx.onTap) { ctx.onTap(x, y, n?.id); return; }
+    if (ctx.onTap) { ctx.onTap(x, y, n?.id, touch); return; }
     if (n) { setSelNode(n.id); setSelEdge(null); setSelGroup(null); draw(); return; }
     const eIdx = hitTestEdge(x, y, graph.edges, edgeNodes(), getLineExpand(), edgeHitOptions());
     if (eIdx !== null) { setSelNode(null); setSelEdge(eIdx); setSelGroup(null); draw(); return; }
@@ -528,75 +558,82 @@ export function setupCanvasEvents(
     setSelNode(null); setSelEdge(null); setSelGroup(null); draw();
   };
 
-  // 视口拖拽时取消长按（修复在集合光晕区域左键拖动触发右键菜单的问题）
   let viewportDragging = false;
-  const onViewportDragStart = () => { viewportDragging = true; clearLongPress(); hideNotePreview(); };
-  const onViewportDragEnd = () => { viewportDragging = false; };
+  let viewportPinching = false;
+  const isNavigatingViewport = () => viewportDragging || viewportPinching;
+  const beginViewportNavigation = () => {
+    clearLongPress();
+    hideNotePreview();
+    sharedState.hoverNodeId = null;
+    ctx.onStructureBoundaryHover?.(null);
+    ctx.onMediaHover?.(null);
+    if (pointerGesture.mode === 'viewport-pan') {
+      pointerGesture.cancel();
+      downPoint = null;
+    }
+  };
+  const onViewportDragStart = () => {
+    viewportDragging = true;
+    beginViewportNavigation();
+    canvas.style.cursor = 'grabbing';
+  };
+  const onViewportDragEnd = () => {
+    viewportDragging = false;
+    canvas.style.cursor = 'grab';
+  };
+  const onViewportPinchStart = () => { viewportPinching = true; beginViewportNavigation(); };
+  const onViewportPinchEnd = () => { viewportPinching = false; };
   if (ctx.viewport) {
     ctx.viewport.on('drag-start', onViewportDragStart);
     ctx.viewport.on('drag-end', onViewportDragEnd);
+    ctx.viewport.on('pinch-start', onViewportPinchStart);
+    ctx.viewport.on('pinch-end', onViewportPinchEnd);
   }
 
   const onPointerDown = (e: PointerEvent) => {
+    if (e.defaultPrevented) return;
     if (ctx.isInteractionEnabled?.() === false) {
       e.preventDefault();
       e.stopImmediatePropagation();
       ctx.onInteractionBlocked?.();
       return;
     }
-    closeContextMenu(); hideNotePreview();
-    if (clearBoxSelection()) draw();
+    if (rightPointerId !== null) {
+      if (e.pointerType !== 'touch' || e.pointerId === rightPointerId) return;
+      cancelRightGesture();
+    }
+    if (pointerGesture.pointerId !== null) {
+      // A second touch hands the gesture back to the viewport's pinch handler.
+      if (e.pointerType === 'touch' && e.pointerId !== pointerGesture.pointerId) cancelPointerGesture();
+      return;
+    }
+    if (e.pointerType === 'touch' && e.isPrimary === false) return;
+    if (e.button !== 0 && e.button !== 2) return;
+    closeContextMenuForCanvasGesture(canvas);
+    hideNotePreview();
     const [x, y] = toWorldPos(e);
     downPoint = [x, y];
     if (e.button === 2) {
       e.preventDefault(); e.stopImmediatePropagation();
+      rightPointerId = e.pointerId;
+      suppressContextMenu = false;
+      pauseViewportForGesture(e.pointerType);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
       // 右键点到节点 → 开始拖拽连线
       const nodes = visibleNodes();
       const hit = hitTestNode(x, y, nodes, getNodeExpand(), nodeHitOptions);
       if (hit && !ctx.isReadOnlyNode?.(hit.id)) {
         rightDragSource = hit.id;
         rightDragged = false;
-        suppressContextMenu = true;
         sharedState.rightDragLink = { sourceId: hit.id, x, y };
-        if (ctx.viewport) ctx.viewport.pause = true;
         return;
       }
-      isRightButtonDown = true;
-      isBoxSelecting = false;
       // 格点吸附：框选起点对齐网格
       const snap = (v: number) => {
         const sp = ctx.getGridSp?.() || 30;
         return ctx.getGridSnapEnabled?.() ? Math.round(v / sp) * sp : v;
       };
       boxStart = [snap(x), snap(y)];
-      if (ctx.viewport) ctx.viewport.pause = true;
-      return;
-    }
-    if (e.button !== 0) return;
-
-    // 第二根触点交回 pixi-viewport 处理 pinch，并取消单指候选手势。
-    if (pointerGesture.pointerId !== null) {
-      const cancelledBoxSelect = pointerGesture.mode === 'box-select';
-      clearLongPress();
-      pointerGesture.cancel();
-      pointerBoxStart = null;
-      if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
-      if (cancelledBoxSelect) ctx.setBoxSelectMode?.(false);
-      if (ctx.viewport) ctx.viewport.pause = false;
-      if (getDraggingNode()) {
-        const draggingNode = getDraggingNode();
-        ctx.setDragScale?.(draggingNode.id, 1.0);
-        cancelDraggedPosition(draggingNode);
-        setDraggingNode(null);
-        endMembershipDrag(true);
-        if (nodeDragStarted) {
-          ctx.onDragEnd?.();
-          nodeDragStarted = false;
-        }
-        setWasDragged(false);
-        draw();
-      }
-      downPoint = null;
       return;
     }
 
@@ -610,29 +647,30 @@ export function setupCanvasEvents(
       return;
     }
     const threshold = e.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD;
-    const draggable = node && nodeDragKind(node) !== null;
+    const touchLink = e.pointerType === 'touch' && ctx.getLinkMode?.();
+    const draggable = node && !touchLink && nodeDragKind(node) !== null;
     pointerGesture.begin(e.pointerId, e.clientX, e.clientY, node?.id ?? null, boxSelect, threshold, Boolean(draggable));
     setWasDragged(false);
     clearLongPress();
 
     if (boxSelect) {
       pointerBoxStart = [x, y];
-      if (ctx.viewport) ctx.viewport.pause = true;
+      pauseViewportForGesture(e.pointerType);
       e.preventDefault();
-      e.stopImmediatePropagation();
+      if (e.pointerType !== 'touch') e.stopImmediatePropagation();
       try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
       return;
     }
 
     longPressTimer = setTimeout(() => {
-      if (pointerGesture.markLongPress(e.pointerId) && !getDraggingNode() && !viewportDragging) {
-        triggerContextMenu(e.clientX, e.clientY);
+      if (pointerGesture.markLongPress(e.pointerId) && !getDraggingNode() && !isNavigatingViewport()) {
+        triggerContextMenu(e.clientX, e.clientY, e.pointerType === 'touch');
       }
       clearLongPress();
     }, LONG_PRESS_DURATION);
 
     if (draggable) {
-      if (ctx.viewport) ctx.viewport.pause = true;
+      pauseViewportForGesture(e.pointerType);
       e.preventDefault();
       try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
     }
@@ -640,21 +678,32 @@ export function setupCanvasEvents(
   canvas.addEventListener("pointerdown", onPointerDown, { capture: true, passive: false });
 
   const onPointerMove = (e: PointerEvent) => {
+    if (rightPointerId !== null && e.pointerId !== rightPointerId) return;
+    sharedState.hoverCanvas = canvas;
+    sharedState.reevaluateHover = reevaluateHover;
     const [mx, my] = toWorldPos(e);
     sharedState.mouseWorldX = mx; sharedState.mouseWorldY = my;
+    const inLinkMode = ctx.getLinkMode?.() && ctx.getLinkSrc?.();
+    const showLinkPreview = inLinkMode && e.pointerType !== 'touch';
+    if (isNavigatingViewport() && rightPointerId === null) {
+      if (showLinkPreview) ctx.onLinkCursorMove?.(mx, my);
+      return;
+    }
     const nodes = visibleNodes();
     const hoverNode = nodes ? hitTestNode(mx, my, nodes, getNodeExpand(), nodeHitOptions) : null;
     const hoverStructureId = hoverNode ? null : ctx.hitStructureBoundary?.(mx, my) ?? null;
     sharedState.hoverNodeId = hoverNode ? hoverNode.id : null;
     ctx.onStructureBoundaryHover?.(hoverStructureId);
-    if (hoverNode) sharedState.focusHoverNodeId = hoverNode.id;
+    if (hoverNode) {
+      sharedState.focusHoverCanvas = canvas;
+      sharedState.focusHoverNodeId = hoverNode.id;
+    }
     if (hoverNode?.mediaType) {
       ctx.onMediaHover?.(hoverNode.id);
     } else {
       ctx.onMediaHover?.(null);
     }
     if (sharedState.focusMode && sharedState.directDraw) sharedState.directDraw();
-    const inLinkMode = ctx.getLinkMode?.() && ctx.getLinkSrc?.();
     // 右键拖拽连线
     if (rightDragSource) {
       if (downPoint && Math.hypot(mx - downPoint[0], my - downPoint[1]) >= DRAG_THRESHOLD) {
@@ -670,7 +719,7 @@ export function setupCanvasEvents(
     if (gestureMove?.moved) clearLongPress();
     if (gestureMove?.mode === 'box-select' && pointerBoxStart) {
       e.preventDefault();
-      e.stopImmediatePropagation();
+      if (e.pointerType !== 'touch') e.stopImmediatePropagation();
       if (gestureMove.moved && ctx.selectionBox) {
         const [scrX1, scrY1] = worldToScreen(pointerBoxStart[0], pointerBoxStart[1]);
         const [scrX2, scrY2] = worldToScreen(mx, my);
@@ -733,10 +782,8 @@ export function setupCanvasEvents(
     }
     // 空白区域拖动由 viewport 处理；这里只取消候选长按。
     if (gestureMove?.mode === 'viewport-pan' && gestureMove.moved) clearLongPress();
-    if (ctx.onLinkCursorMove && ctx.getLinkMode?.() && ctx.getLinkSrc?.()) {
-      ctx.onLinkCursorMove(mx, my);
-    }
-    if (e.pointerType !== 'touch' && !e.buttons && !e.ctrlKey && !e.metaKey && !inLinkMode && !viewportDragging && !hasOpenContextMenu()
+    if (showLinkPreview) ctx.onLinkCursorMove?.(mx, my);
+    if (e.pointerType !== 'touch' && !e.buttons && !e.ctrlKey && !e.metaKey && !inLinkMode && !hasOpenContextMenu()
       && !getDraggingNode() && typeof hoverNode?.note === 'string' && hoverNode.note.trim()) {
       queueNotePreview(hoverNode.id);
     } else if (hoveredNoteId !== null) leaveNotePreview();
@@ -748,7 +795,7 @@ export function setupCanvasEvents(
       return (ctx.getGridSnapEnabled?.() && boxStart) ? Math.round(v / sp) * sp : v;
     };
     const bx2 = snapEnd(mx), by2 = snapEnd(my);
-    if (isRightButtonDown && !isBoxSelecting && boxStart) {
+    if (!isBoxSelecting && boxStart) {
       const [sx1, sy1] = worldToScreen(boxStart[0], boxStart[1]);
       const [sx2, sy2] = worldToScreen(bx2, by2);
       if (Math.hypot(sx2 - sx1, sy2 - sy1) >= BOX_MIN_SIZE) {
@@ -770,7 +817,7 @@ export function setupCanvasEvents(
   canvas.addEventListener("pointermove", onPointerMove);
 
   const onPointerUp = (e: PointerEvent) => {
-    if (rightDragSource === null && !isRightButtonDown && pointerGesture.pointerId !== e.pointerId) return;
+    if (rightPointerId !== e.pointerId && pointerGesture.pointerId !== e.pointerId) return;
     // 右键拖拽连线释放（不依赖 e.button，部分平台 pointerup 时 button 为 0）
     if (rightDragSource) {
       const [mx, my] = toWorldPos(e);
@@ -788,34 +835,21 @@ export function setupCanvasEvents(
       } else if (!rightDragged) {
         triggerContextMenu(e.clientX, e.clientY);
       }
-      rightDragSource = null;
-      rightDragged = false;
-      sharedState.rightDragLink = null;
-      suppressContextMenu = true;
-      lastBoxUpTime = Date.now();
-      if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
+      finishRightGesture();
       draw();
       e.preventDefault(); e.stopImmediatePropagation(); return;
     }
-    if (e.button === 2) {
-      if (isRightButtonDown) {
-        isRightButtonDown = false;
-        if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
-        if (isBoxSelecting) {
-          isBoxSelecting = false;
-          if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
-          if (boxStart) {
-            const sp = ctx.getGridSp?.() || 30;
-            const snapV = (v: number) => ctx.getGridSnapEnabled?.() ? Math.round(v / sp) * sp : v;
-            const [mx, my] = toWorldPos(e);
-            const sel = getSelectionInRect(boxStart[0], boxStart[1], snapV(mx), snapV(my));
-            showBoxMenu(sel.nodes, sel.edges, e.clientX, e.clientY);
-          }
-          boxStart = null;
-          lastBoxUpTime = Date.now();
-        } else {
-          triggerContextMenu(e.clientX, e.clientY);
-        }
+    if (rightPointerId === e.pointerId) {
+      const start = isBoxSelecting ? boxStart : null;
+      finishRightGesture();
+      if (start) {
+        const sp = ctx.getGridSp?.() || 30;
+        const snapV = (v: number) => ctx.getGridSnapEnabled?.() ? Math.round(v / sp) * sp : v;
+        const [mx, my] = toWorldPos(e);
+        const sel = getSelectionInRect(start[0], start[1], snapV(mx), snapV(my));
+        showBoxMenu(sel.nodes, sel.edges, e.clientX, e.clientY);
+      } else {
+        triggerContextMenu(e.clientX, e.clientY);
       }
       e.preventDefault(); e.stopImmediatePropagation(); return;
     }
@@ -826,18 +860,20 @@ export function setupCanvasEvents(
 
     if (gestureEnd.mode === 'box-select') {
       e.preventDefault();
-      e.stopImmediatePropagation();
+      if (e.pointerType !== 'touch') e.stopImmediatePropagation();
       if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
       if (pointerBoxStart && gestureEnd.moved) {
         const [mx, my] = toWorldPos(e);
         const sel = getSelectionInRect(pointerBoxStart[0], pointerBoxStart[1], mx, my);
         showBoxMenu(sel.nodes, sel.edges, e.clientX, e.clientY);
+      } else if (!gestureEnd.moved && !gestureEnd.targetNodeId) {
+        dismissBoxSelection();
       }
       pointerBoxStart = null;
       ctx.setBoxSelectMode?.(false);
-      if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
+      restoreGestureViewport();
       downPoint = null;
-      try { canvas.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+      releaseGestureCapture(e.pointerId);
       return;
     }
 
@@ -868,6 +904,7 @@ export function setupCanvasEvents(
       }
       draw();
     } else if (gestureEnd.tap) {
+      dismissBoxSelection();
       // 卡片局部 simulation 在按下和松开之间仍可能移动节点；优先使用按下时锁定的节点。
       const lockedNode = gestureEnd.targetNodeId
         ? visibleNodes().find((candidate: any) => candidate.id === gestureEnd.targetNodeId)
@@ -878,47 +915,86 @@ export function setupCanvasEvents(
         const node = lockedNode ?? hitTestNode(x, y, visibleNodes(), getNodeExpand(), nodeHitOptions);
         const graphNode = node && ctx.graph.nodes.find((candidate: any) => candidate.id === node.id);
         if (graphNode?.hyperlink) window.open(graphNode.hyperlink, '_blank');
-        else handleTap(x, y, lockedNode?.id);
+        else handleTap(x, y, lockedNode?.id, e.pointerType === 'touch');
       } else if (!lockedNode || lockedNode.id !== getSelNode() || ctx.getLinkMode?.()
-        || !ctx.getNodeTitleBounds?.(lockedNode, tapX, tapY) || !ctx.onNodeTitleTap?.(lockedNode.id)) {
-        handleTap(x, y, lockedNode?.id);
+        || !ctx.getNodeTitleBounds?.(lockedNode, tapX, tapY) || !ctx.onNodeTitleTap?.(lockedNode.id, e)) {
+        handleTap(x, y, lockedNode?.id, e.pointerType === 'touch');
       }
     }
 
     setWasDragged(false);
-    if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
+    restoreGestureViewport();
     downPoint = null;
-    try { canvas.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    releaseGestureCapture(e.pointerId);
   };
   window.addEventListener("pointerup", onPointerUp, { capture: true });
 
-  const onPointerCancel = (e: PointerEvent) => {
-    if (rightDragSource) { cancelRightDragLink(); return; }
-    if (!pointerGesture.cancel(e.pointerId)) return;
+  const cancelPointerGesture = (event?: PointerEvent) => {
+    const pointerId = pointerGesture.pointerId;
+    const wasBoxSelecting = pointerGesture.mode === 'box-select';
+    if (pointerId === null || !pointerGesture.cancel(event?.pointerId)) return;
     clearLongPress();
     pointerBoxStart = null;
-    if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
+    if (wasBoxSelecting) {
+      if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
+      ctx.setBoxSelectMode?.(false);
+    }
     if (getDraggingNode()) {
       const node = getDraggingNode();
       ctx.setDragScale?.(node.id, 1.0);
       cancelDraggedPosition(node);
       setDraggingNode(null);
-      endMembershipDrag(true, e);
+      endMembershipDrag(true, event);
       if (nodeDragStarted) {
         ctx.onDragEnd?.();
         nodeDragStarted = false;
       }
     }
     setWasDragged(false);
-    if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
+    restoreGestureViewport();
     downPoint = null;
+    canvas.style.cursor = 'grab';
+    releaseGestureCapture(pointerId);
     draw();
   };
+  const onPointerCancel = (e: PointerEvent) => {
+    if (rightPointerId === e.pointerId) cancelRightGesture();
+    else cancelPointerGesture(e);
+  };
+  const onWindowBlur = () => {
+    if (viewportDragging) canvas.style.cursor = 'grab';
+    viewportDragging = false;
+    viewportPinching = false;
+    hideNotePreview();
+    if (rightPointerId !== null) cancelRightGesture();
+    cancelPointerGesture();
+  };
+  const onOrientationChange = () => {
+    // The previous screen coordinates no longer describe the same box.
+    if (boxStart) cancelRightGesture();
+    if (pointerGesture.mode === 'box-select') cancelPointerGesture();
+  };
+  const onCancelGestureKey = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape') return;
+    if (rightPointerId !== null) cancelRightGesture();
+    else if (pointerGesture.mode === 'box-select') cancelPointerGesture();
+    else return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  document.addEventListener('keydown', onCancelGestureKey);
+  window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('orientationchange', onOrientationChange);
   canvas.addEventListener("pointercancel", onPointerCancel);
+  canvas.addEventListener('lostpointercapture', onPointerCancel);
 
   const onPointerLeave = () => {
     leaveNotePreview();
-    sharedState.hoverNodeId = null;
+    if (sharedState.reevaluateHover === reevaluateHover) {
+      sharedState.reevaluateHover = null;
+      sharedState.hoverNodeId = null;
+      sharedState.hoverCanvas = null;
+    }
     ctx.onStructureBoundaryHover?.(null);
     ctx.onMediaHover?.(null);
     if (sharedState.focusMode && sharedState.directDraw) sharedState.directDraw();
@@ -927,6 +1003,7 @@ export function setupCanvasEvents(
 
   // 每帧重新检测悬停（防止节点移出鼠标后仍保持 hover 状态）
   const reevaluateHover = () => {
+    if (isNavigatingViewport()) return;
     const mx = sharedState.mouseWorldX, my = sharedState.mouseWorldY;
     const nodes = visibleNodes();
     if (nodes) {
@@ -935,14 +1012,17 @@ export function setupCanvasEvents(
       const structureId = hn ? null : ctx.hitStructureBoundary?.(mx, my) ?? null;
       sharedState.hoverNodeId = hn ? hn.id : null;
       ctx.onStructureBoundaryHover?.(structureId);
-      if (hn) sharedState.focusHoverNodeId = hn.id;
+      if (hn) {
+        sharedState.focusHoverCanvas = canvas;
+        sharedState.focusHoverNodeId = hn.id;
+      }
       ctx.onMediaHover?.(hn?.mediaType ? hn.id : null);
     }
   };
-  sharedState.reevaluateHover = reevaluateHover;
 
   const onContextMenu = (e: MouseEvent) => {
     e.preventDefault(); hideNotePreview();
+    if (rightPointerId !== null && (e.buttons & 2) !== 0) return;
     // 右键拖拽连线释放（pointerup 可能不触发，以此兜底）
     if (rightDragSource) {
       try {
@@ -968,19 +1048,15 @@ export function setupCanvasEvents(
           triggerContextMenu(e.clientX, e.clientY);
         }
       } finally {
-        // 无论如何清理状态
-        rightDragSource = null;
-        rightDragged = false;
-        sharedState.rightDragLink = null;
+        finishRightGesture();
         suppressContextMenu = false;
-        lastBoxUpTime = Date.now();
-        if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
         draw();
       }
       return;
     }
+    if (rightPointerId !== null) return;
     if (suppressContextMenu) { suppressContextMenu = false; return; }
-    if (Date.now() - lastBoxUpTime < 200) return; // 框选刚完成，跳过右键菜单
+    if (Date.now() - lastRightGestureEnd < 200) return;
     triggerContextMenu(e.clientX, e.clientY);
   };
   canvas.addEventListener("contextmenu", onContextMenu);
@@ -995,35 +1071,10 @@ export function setupCanvasEvents(
     pendingTimers.clear();
     clearBoxSelection();
     disposeSelectionHandlers();
-    const activePointerId = pointerGesture.pointerId;
-    pointerGesture.cancel();
-    downPoint = null;
-    pointerBoxStart = null;
-    boxStart = null;
-    rightDragSource = null;
-    rightDragged = false;
-    isRightButtonDown = false;
-    isBoxSelecting = false;
-    sharedState.rightDragLink = null;
+    finishRightGesture();
+    cancelPointerGesture();
     ctx.onStructureBoundaryHover?.(null);
-    if (activePointerId !== null) {
-      try { canvas.releasePointerCapture(activePointerId); } catch (_) { /* ignore */ }
-    }
-    if (getDraggingNode()) {
-      const node = getDraggingNode();
-      ctx.setDragScale?.(node.id, 1.0);
-      cancelDraggedPosition(node);
-      setDraggingNode(null);
-    }
-    endMembershipDrag(true);
-    if (nodeDragStarted) {
-      ctx.onDragEnd?.();
-      nodeDragStarted = false;
-    }
-    setWasDragged(false);
-    if (ctx.viewport && !ctx.isCardGridMode?.()) ctx.viewport.pause = false;
     canvas.style.cursor = 'grab';
-    if (ctx.selectionBox) ctx.selectionBox.style.display = 'none';
     hideNotePreview();
     notePreview.destroy();
     magnifier.destroy();
@@ -1031,16 +1082,25 @@ export function setupCanvasEvents(
     canvas.removeEventListener("pointerdown", onPointerDown, { capture: true });
     canvas.removeEventListener("pointermove", onPointerMove);
     canvas.removeEventListener("pointercancel", onPointerCancel);
+    canvas.removeEventListener('lostpointercapture', onPointerCancel);
     canvas.removeEventListener("pointerleave", onPointerLeave);
     canvas.removeEventListener('wheel', hideNotePreview);
     canvas.removeEventListener("dblclick", onDoubleClick);
     canvas.removeEventListener("contextmenu", onContextMenu);
-    document.removeEventListener('keydown', onCancelLinkKey);
+    document.removeEventListener('keydown', onCancelGestureKey);
     window.removeEventListener("pointerup", onPointerUp, { capture: true });
-    window.removeEventListener('blur', hideNotePreview);
+    window.removeEventListener('blur', onWindowBlur);
+    window.removeEventListener('orientationchange', onOrientationChange);
     ctx.viewport?.off?.('drag-start', onViewportDragStart);
     ctx.viewport?.off?.('drag-end', onViewportDragEnd);
+    ctx.viewport?.off?.('pinch-start', onViewportPinchStart);
+    ctx.viewport?.off?.('pinch-end', onViewportPinchEnd);
 
-    if (sharedState.reevaluateHover === reevaluateHover) sharedState.reevaluateHover = null;
+    if (sharedState.reevaluateHover === reevaluateHover) {
+      sharedState.reevaluateHover = null;
+      sharedState.hoverNodeId = null;
+      sharedState.hoverCanvas = null;
+    }
+    if (sharedState.focusHoverCanvas === canvas) sharedState.focusHoverNodeId = null;
   };
 }

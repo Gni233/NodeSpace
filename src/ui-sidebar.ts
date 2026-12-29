@@ -23,9 +23,15 @@ export interface FileTreeItem {
   children: FileTreeItem[];
 }
 
+interface GraphOriginLink {
+  file: string;
+  open: () => void;
+}
+
 import { safePrompt } from './dialog';
 import { confirmAction } from './toast';
 import { showActionWheel, type ContextMenuItem } from './ui-contextmenu';
+import { revealFileTreeRow } from './file-tree-scroll';
 import {SIDEBAR_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_MIN_WIDTH, getResponsiveSidebarWidth, V } from "./layout-constants";
 import type { VaultIndex, VaultResource } from './vault';
 
@@ -84,7 +90,35 @@ export function createSidebar(
   const content = document.createElement('div');
   content.className = 'fg-sidebar-content';
   content.style.cssText = 'display:flex;flex:1;flex-direction:column;min-height:0;';
-  sidebar.appendChild(content);
+
+  const paneSwitchControls = document.createElement('div');
+  paneSwitchControls.className = 'fg-sidebar-pane-switch fg-sidebar-content-section';
+  paneSwitchControls.hidden = true;
+  paneSwitchControls.setAttribute('role', 'group');
+  paneSwitchControls.setAttribute('aria-label', '切换窗格');
+
+  const graphOrigin = document.createElement('div');
+  graphOrigin.className = 'fg-sidebar-graph-origin fg-sidebar-content-section';
+  graphOrigin.hidden = true;
+  const graphOriginButton = (label: string) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.hidden = true;
+    const title = document.createElement('span'), file = document.createElement('small');
+    title.textContent = label;
+    button.append(title, file);
+    graphOrigin.appendChild(button);
+    return (link?: GraphOriginLink, pending = false) => {
+      button.hidden = !link;
+      button.disabled = pending;
+      button.onclick = link?.open ?? null;
+      button.title = link?.file ?? '';
+      file.textContent = link?.file.replace(/\.json$/i, '') ?? '';
+    };
+  };
+  const setOriginBack = graphOriginButton('返回局部图');
+  const setOriginSource = graphOriginButton('查看来源');
+  sidebar.append(paneSwitchControls, graphOrigin, content);
 
   const newRow = document.createElement('div');
   newRow.className = 'fg-sidebar-new-row fg-sidebar-content-section';
@@ -263,6 +297,7 @@ export function createSidebar(
         : resource.kind === 'video' ? '▶' : resource.kind === 'pdf' ? '▤' : '▧';
       const label = resource.title || resource.name.replace(/\.[^.]+$/, '');
       const canEditOriginal = resource.kind === 'markdown' && !!callbacks.onEditVaultMarkdown;
+      const canOpenOriginal = resource.kind === 'markdown' && !!callbacks.onOpenVaultResourceInObsidian;
       identify(row, 'vault-resource:' + resource.path, label + (canEditOriginal ? '，原文可编辑' : '，只读来源'), parentKey);
       if (currentVaultPath === resource.path) row.setAttribute('aria-current', 'page');
       const detail = resource.kind === 'markdown' && resource.headingCount
@@ -272,14 +307,14 @@ export function createSidebar(
       (row.querySelector('.fg-vault-resource-icon') as HTMLElement).textContent = icon;
       (row.querySelector('.fg-vault-row-label') as HTMLElement).textContent = label;
       (row.querySelector('.fg-vault-resource-detail') as HTMLElement).textContent = detail;
-      row.title = `${resource.path}\n单击：查看空间${canEditOriginal ? '\n右键：编辑原文' : ''}${resource.kind === 'markdown' ? '\n双击：在 Obsidian 中打开' : ''}`;
+      row.title = `${resource.path}\n单击：查看空间${canEditOriginal ? '\n右键：编辑原文' : ''}${canOpenOriginal ? '\n双击：在 Obsidian 中打开' : ''}`;
       row.onclick = () => {
         currentVaultPath = resource.path;
         renderVaultExplorer();
         callbacks.onSelectVaultResource?.(resource.path);
       };
       if (resource.kind === 'markdown') {
-        row.ondblclick = event => {
+        if (canOpenOriginal) row.ondblclick = event => {
           event.preventDefault();
           callbacks.onOpenVaultResourceInObsidian?.(resource.path);
         };
@@ -287,7 +322,7 @@ export function createSidebar(
           ...(canEditOriginal ? [{ label: '编辑原文', icon: 'edit', action: () => callbacks.onEditVaultMarkdown?.(resource.path) }] : []),
           { label: '在 NodeSpace 中查看', icon: 'open', action: () => callbacks.onSelectVaultResource?.(resource.path) },
           { label: '作为引用放入图', icon: 'link', action: () => callbacks.onReferenceVaultResource?.(resource.path) },
-          { label: '在 Obsidian 中打开', icon: 'open', action: () => callbacks.onOpenVaultResourceInObsidian?.(resource.path) },
+          ...(canOpenOriginal ? [{ label: '在 Obsidian 中打开', icon: 'open', action: () => callbacks.onOpenVaultResourceInObsidian?.(resource.path) }] : []),
         ]);
       } else {
         row.oncontextmenu = event => showMenu(event, [
@@ -374,31 +409,23 @@ export function createSidebar(
     el.addEventListener('touchcancel', () => { clearSidebarLongPress(); });
   }
 
-  // 拖拽文件到文件夹
-  let lastDropTarget: HTMLElement | null = null;
-
-  const renderTree = (items: FileTreeItem[], container: HTMLElement, depth: number, parentPath: string) => {
+  const renderTree = (items: FileTreeItem[], container: HTMLElement, parentPath: string) => {
     items.forEach(item => {
       const fullPath = parentPath ? `${parentPath}/${item.name}` : item.name;
-      const indent = depth * 14;
 
       if (item.kind === 'directory') {
         const dirItem = document.createElement('button');
         dirItem.type = 'button';
         identify(dirItem, 'graph:' + fullPath, item.name + '，文件夹', parentPath ? 'graph:' + parentPath : '');
         dirItem.className = 'fg-tree-directory';
-        dirItem.style.cssText = `-webkit-app-region:no-drag;display:flex;align-items:center;gap:4px;padding:2px 10px 2px ${10 + indent}px;`;
-
         const toggle = document.createElement('span');
         const isOpen = openDirs.has(fullPath);
         dirItem.setAttribute('aria-expanded', String(isOpen));
         toggle.setAttribute('aria-hidden', 'true');
-        toggle.textContent = isOpen ? '\u25BE' : '\u25B8';
-        toggle.style.cssText = `width:12px;font-size:${V('--fg-font-xs', '0.72em')};cursor:pointer;flex-shrink:0;`;
+        toggle.className = 'fg-tree-row-icon';
         dirItem.onclick = () => {
           if (openDirs.has(fullPath)) openDirs.delete(fullPath);
           else openDirs.add(fullPath);
-          toggle.textContent = openDirs.has(fullPath) ? '\u25BE' : '\u25B8';
           dirItem.setAttribute('aria-expanded', String(openDirs.has(fullPath)));
           renderChildren();
         };
@@ -406,7 +433,8 @@ export function createSidebar(
 
         const nameSpan = document.createElement('span');
         nameSpan.textContent = item.name;
-        nameSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        nameSpan.className = 'fg-tree-row-label';
+        dirItem.title = item.name;
         dirItem.appendChild(nameSpan);
 
         // 右键菜单（文件夹）
@@ -441,10 +469,10 @@ export function createSidebar(
         ], true);
 
         // 拖放目标
-        dirItem.addEventListener('dragover', (ev) => { ev.preventDefault(); dirItem.style.background = V('--fg-button-hover', '#444'); });
-        dirItem.addEventListener('dragleave', () => { dirItem.style.background = ''; });
+        dirItem.addEventListener('dragover', (ev) => { ev.preventDefault(); dirItem.classList.add('is-drop-target'); });
+        dirItem.addEventListener('dragleave', () => { dirItem.classList.remove('is-drop-target'); });
         dirItem.addEventListener('drop', (ev) => {
-          ev.preventDefault(); dirItem.style.background = '';
+          ev.preventDefault(); dirItem.classList.remove('is-drop-target');
           const src = (ev.dataTransfer?.getData('text/plain') || '');
           if (src && src !== fullPath) onMoveFile?.(src, fullPath);
         });
@@ -452,17 +480,13 @@ export function createSidebar(
         container.appendChild(dirItem);
 
         const childrenContainer = document.createElement('div');
-        childrenContainer.style.cssText = `margin-left:${7 + indent}px;border-left:1px solid ${V('--fg-border-light', 'rgba(255,255,255,0.08)')};`;
-        childrenContainer.style.display = 'none';
+        childrenContainer.className = 'fg-tree-children';
         container.appendChild(childrenContainer);
 
         function renderChildren() {
           childrenContainer.innerHTML = '';
           if (openDirs.has(fullPath)) {
-            childrenContainer.style.display = '';
-            renderTree(item.children, childrenContainer, depth + 1, fullPath);
-          } else {
-            childrenContainer.style.display = 'none';
+            renderTree(item.children, childrenContainer, fullPath);
           }
         }
         renderChildren();
@@ -474,23 +498,20 @@ export function createSidebar(
         const isActive = fullPath === currentFile;
         if (isActive) fileItem.setAttribute('aria-current', 'page');
         fileItem.className = 'fg-tree-file' + (isActive ? ' is-active' : '');
-        fileItem.style.cssText = `-webkit-app-region:no-drag;display:flex;align-items:center;gap:6px;padding:3px 10px 3px ${10 + 12 + indent - 3}px;cursor:pointer;transition:background var(--fg-transition-fast,0.15s ease);${isActive ? `background:${V('--fg-sidebar-item-active', '#3a3a3a')};color:${V('--fg-text', '#fff')};border-left:3px solid ${V('--fg-accent', '#5B8FF9')};` : ''}`;
-        fileItem.onmouseenter = () => { if (!isActive) fileItem.style.background = V('--fg-sidebar-item-hover', '#333'); };
-        fileItem.onmouseleave = () => { if (!isActive) fileItem.style.background = ''; };
 
         fileItem.addEventListener('dragstart', (ev) => {
           ev.dataTransfer?.setData('text/plain', fullPath);
         });
 
         const dot = document.createElement('span');
-        dot.textContent = '\u00B7';
         dot.setAttribute('aria-hidden', 'true');
-        dot.style.cssText = 'font-size:1.2em;line-height:0;flex-shrink:0;opacity:0.5;';
+        dot.className = 'fg-tree-row-icon';
         fileItem.appendChild(dot);
 
         const label = document.createElement('span');
-        label.textContent = item.name.replace('.json', '');
-        label.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        label.textContent = item.name.replace(/\.json$/i, '');
+        fileItem.title = label.textContent;
+        label.className = 'fg-tree-row-label';
         fileItem.appendChild(label);
 
         fileItem.onclick = () => {
@@ -562,7 +583,7 @@ export function createSidebar(
       empty.style.cssText = `padding:20px;color:${V('--fg-text-dim', '#666')};text-align:center;`;
       fileTree.appendChild(empty);
     } else {
-      renderTree(treeData, fileTree, 0, '');
+      renderTree(treeData, fileTree, '');
     }
     restoreFocus(fileTree, remembered);
   };
@@ -593,6 +614,43 @@ export function createSidebar(
     }},
   ]);
 
+  function expandAncestors(path: string, opened: Set<string>, prefix = ''): boolean {
+    const parts = path.split('/');
+    let changed = false;
+    for (let depth = 1; depth < parts.length; depth++) {
+      const key = prefix + parts.slice(0, depth).join('/');
+      if (!opened.has(key)) {
+        opened.add(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function revealCurrent(): HTMLButtonElement | undefined {
+    let key: string;
+    if (currentVaultPath && vaultData) {
+      const path = currentVaultPath;
+      const root = vaultData.notes.some(note => note.path === path) ? 'notes'
+        : vaultData.attachments.some(attachment => attachment.path === path) ? 'media' : undefined;
+      if (!root) return;
+      const expandRoot = !openVaultRoots.has(root);
+      openVaultRoots.add(root);
+      const expandFolders = expandAncestors(path, openVaultDirs, `${root}:`);
+      if (expandRoot || expandFolders) renderVaultExplorer();
+      key = 'vault-resource:' + path;
+    } else if (currentFile) {
+      if (expandAncestors(currentFile, openDirs)) updateFileTree(treeData, currentFile);
+      key = 'graph:' + currentFile;
+    } else return;
+    const row = navigationRows(content).find(candidate => candidate.dataset.navigationKey === key);
+    if (row) {
+      const heading = currentVaultPath ? vaultSection.querySelector('.fg-vault-heading') : null;
+      revealFileTreeRow(content, row, heading?.getBoundingClientRect().height ?? 0);
+    }
+    return row;
+  }
+
   const applyCollapsed = () => {
     sidebar.classList.toggle('is-collapsed', collapsed);
     sidebar.style.width = `${collapsed ? SIDEBAR_COLLAPSED_WIDTH : getResponsiveSidebarWidth()}px`;
@@ -609,6 +667,7 @@ export function createSidebar(
   collapseBtn.onclick = () => {
     collapsed = !collapsed;
     applyCollapsed();
+    if (!collapsed) revealCurrent();
   };
   const closeOnEscape = (event: KeyboardEvent) => {
     if (event.key !== 'Escape' || event.defaultPrevented || collapsed) return;
@@ -646,13 +705,25 @@ export function createSidebar(
   parent.appendChild(sidebar);
   // 默认折叠
   applyCollapsed();
-  return { sidebar, updateFileTree, getCurrentFile: () => currentFile,
+  return { sidebar, paneSwitchControls, updateFileTree, getCurrentFile: () => currentFile,
+    close: () => {
+      if (collapsed) return;
+      collapsed = true;
+      applyCollapsed();
+    },
+    setGraphOriginLinks(source?: GraphOriginLink, back?: GraphOriginLink, pending = false) {
+      graphOrigin.hidden = !source && !back;
+      setOriginSource(source, pending);
+      setOriginBack(back, pending);
+    },
     open: () => {
+      let current: HTMLButtonElement | undefined;
       if (collapsed) {
         collapsed = false;
         applyCollapsed();
+        current = revealCurrent();
       }
-      (navigationRows(sidebar)[0] ?? collapseBtn).focus();
+      (current ?? navigationRows(sidebar)[0] ?? collapseBtn).focus({ preventScroll: true });
     },
     updateVaultIndex: (index: VaultIndex | null) => { vaultData = index; renderVaultExplorer(); },
     syncActiveVault: (path: string | null) => { currentVaultPath = path; renderVaultExplorer(); },
@@ -674,11 +745,7 @@ export function createSidebar(
       currentVaultPath = null;
       renderVaultExplorer();
       currentFile = name;
-      // 展开嵌套路径的所有父目录
-      const parts = name.split('/');
-      for (let i = 0; i < parts.length - 1; i++) {
-        openDirs.add(parts.slice(0, i + 1).join('/'));
-      }
+      expandAncestors(name, openDirs);
       if (treeData.length > 0) updateFileTree(treeData, name);
     },
   };

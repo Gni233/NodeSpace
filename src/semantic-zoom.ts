@@ -7,11 +7,15 @@
  * the same hard threshold.
  */
 export type SemanticZoomBand = 'overview' | 'balanced' | 'reading';
+export type SemanticTitlePriority = 'detail' | 'branch' | 'neighbor';
 
 export interface SemanticZoomProfile {
   zoom: number;
   band: SemanticZoomBand;
   titleAlpha: number;
+  detailTitleAlpha: number;
+  branchTitleAlpha: number;
+  neighborTitleAlpha: number;
   nodeTitleScale: number;
   bodyAlpha: number;
   referenceBodyAlpha: number;
@@ -48,11 +52,9 @@ export function resolveSemanticZoomBand(
   previous?: SemanticZoomBand | null,
 ): SemanticZoomBand {
   const scale = Number.isFinite(zoom) ? zoom : 1;
-  if (previous === 'overview') return scale >= 0.56 ? 'balanced' : 'overview';
-  if (previous === 'reading') return scale < 0.94 ? 'balanced' : 'reading';
-  if (previous === 'balanced') {
-    if (scale < 0.48) return 'overview';
-    if (scale >= 1.06) return 'reading';
+  if (previous) {
+    if (scale < 0.48 || (previous === 'overview' && scale < 0.56)) return 'overview';
+    if (scale >= 1.06 || (previous === 'reading' && scale >= 0.94)) return 'reading';
     return 'balanced';
   }
   if (scale < 0.52) return 'overview';
@@ -76,6 +78,9 @@ export function semanticZoomProfile(
     zoom: scale,
     band: resolveSemanticZoomBand(scale, previousBand),
     titleAlpha: semanticSmoothstep(0.22, 0.36, scale),
+    detailTitleAlpha: semanticSmoothstep(0.32, 0.53, scale),
+    branchTitleAlpha: semanticSmoothstep(0.19, 0.38, scale),
+    neighborTitleAlpha: semanticSmoothstep(0.15, 0.37, scale),
     nodeTitleScale: readableScale(scale, 1.5, 0.95),
     bodyAlpha: semanticSmoothstep(0.30, 0.48, scale),
     referenceBodyAlpha: semanticSmoothstep(0.24, 0.38, scale),
@@ -92,6 +97,68 @@ export function semanticZoomProfile(
 
 export function semanticViewportCapacity(width: number, height: number): number {
   return clamp(Math.floor((Math.max(320, width) * Math.max(240, height)) / 108_000), 3, 18);
+}
+
+interface OverviewTitleNode {
+  id: string;
+  label?: string;
+  headingLevel?: number;
+  collapsed?: boolean;
+  _dying?: number;
+}
+
+type TitleEndpoint = string | { id: string };
+interface OverviewTitleEdge {
+  source: TitleEndpoint;
+  target: TitleEndpoint;
+  _dyingAt?: number;
+  _structureMembership?: boolean;
+}
+
+/** Rank titles once per scene update. Zoom changes only their opacity. */
+export function semanticOverviewTitles(
+  nodes: readonly OverviewTitleNode[],
+  edges: readonly OverviewTitleEdge[],
+  options: { hidden: ReadonlySet<string>; selected: string | null; width: number; height: number },
+) {
+  const { hidden, selected, width, height } = options;
+  const capacity = semanticViewportCapacity(width, height);
+  const priorities = new Map<string, SemanticTitlePriority>();
+  if (nodes.length <= capacity * 2) return priorities;
+  const visible = new Map(nodes.filter(node => !node._dying && !hidden.has(node.id)).map(node => [node.id, node]));
+  const titled = [...visible.values()].filter(node => typeof node.label === 'string' && node.label.trim());
+  if (titled.length <= capacity * 2) return priorities;
+
+  const children = new Map<string, Set<string>>();
+  const neighbors = new Set<string>();
+  const level = (node: OverviewTitleNode) => clamp(Math.round(node.headingLevel || 6), 1, 6);
+  for (const edge of edges) {
+    if (edge._dyingAt || edge._structureMembership) continue;
+    const source = typeof edge.source === 'string' ? edge.source : edge.source?.id;
+    const target = typeof edge.target === 'string' ? edge.target : edge.target?.id;
+    const from = visible.get(source), to = visible.get(target);
+    if (!from || !to || source === target) continue;
+    if (level(to) >= level(from)) {
+      const linked = children.get(source) ?? new Set<string>();
+      linked.add(target);
+      children.set(source, linked);
+    }
+    if (source === selected) neighbors.add(target);
+    if (target === selected) neighbors.add(source);
+  }
+  const childCount = (node: OverviewTitleNode) => children.get(node.id)?.size ?? 0;
+  const byImportance = (a: OverviewTitleNode, b: OverviewTitleNode) =>
+    level(a) - level(b) || childCount(b) - childCount(a) || a.id.localeCompare(b.id);
+  for (const node of titled) priorities.set(node.id, 'detail');
+  const landmarkLimit = clamp(Math.round(capacity * 0.65), 2, 7);
+  const landmarks = titled.filter(node => node.collapsed || childCount(node) > 1 || (level(node) <= 2 && childCount(node) === 1));
+  landmarks.sort(byImportance);
+  for (const node of landmarks.slice(0, landmarkLimit)) priorities.set(node.id, 'branch');
+  const linkedTitles = titled.filter(node => neighbors.has(node.id)).sort(byImportance);
+  for (const node of linkedTitles.slice(0, capacity <= 4 ? 2 : 3)) {
+    priorities.set(node.id, 'neighbor');
+  }
+  return priorities;
 }
 
 /** A single screen-space budget bounds card forms and secondary annotations.

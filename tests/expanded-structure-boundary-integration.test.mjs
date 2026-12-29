@@ -94,7 +94,8 @@ test('renderPane gates root boundaries, hides expanded circles, filters membersh
     { edge: direct, projectionIndex: 0 }, { edge: ordinary, projectionIndex: 2 },
   ]);
   assert.deepEqual(projectEdges({ edges }, true), edges.map((edge, projectionIndex) => ({ edge, projectionIndex })));
-  assert.match(text, /cardHiddenEdgeIndices\?\.has\(projectionIndex\) \|\| foldedBranch\) \{\s*collapsedEdgeIndices\.add\(renderIndex\)/);
+  assert.match(text, /const hiddenInCardLayout = cardHiddenEdgeIndices\?\.has\(projectionIndex\)/);
+  assert.match(text, /if \(hiddenInCardLayout \|\| \(foldedBranch && !sourceAnim\?\._collapseAnim && !targetAnim\?\._collapseAnim\)\) \{\s*collapsedEdgeIndices\.add\(renderIndex\)/);
   assert.match(text, /collapseEdgeFade\.set\(renderIndex, alpha\)/);
   assert.match(text, /paneStructureBoundaryEndpoints\(st\)/);
   assert.match(text, /updateEdges\(pixi\.edgeLayer, edgeGraph, edgeRenderNodes/);
@@ -106,9 +107,15 @@ test('ordinary edge hit testing ignores structure membership edges', async () =>
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const groupUrl = `data:text/javascript;base64,${Buffer.from(groupOutput).toString('base64')}`;
+  const motionSource = await readFile(path.join(root, 'src', 'hierarchy-motion.ts'), 'utf8');
+  const motionOutput = ts.transpileModule(motionSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const motionUrl = `data:text/javascript;base64,${Buffer.from(motionOutput).toString('base64')}`;
   const source = (await readFile(path.join(root, 'src', 'geometry', 'hit.ts'), 'utf8'))
     .replace("from '../node-radius'", `from '${nodeRadiusModuleUrl}'`)
-    .replace("from '../group-membership'", `from '${groupUrl}'`);
+    .replace("from '../group-membership'", `from '${groupUrl}'`)
+    .replace("from '../hierarchy-motion'", `from '${motionUrl}'`);
   const output = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -162,7 +169,7 @@ test('main and PaneManager factories wire pane-local boundary interaction and li
   assert.match(bindText, /pi\.hoverStructureId = nextId/);
   assert.match(bindText, /onStructureBoundaryTap: \(id: string\) => \{/);
   assert.match(bindText, /fillNode\(id\)/);
-  assert.match(bindText, /onNodeDoubleClick: \(id: string\) => enterStructureForPane\(pi, id\)/);
+  assert.match(bindText, /onNodeDoubleClick: \(id: string\) => \{[\s\S]*?enterStructureForPane\(pi, id\)/);
 
   for (const name of ['loadGraphData', 'loadGraphDataPane1', 'loadGraphForPane']) {
     const fn = functionLike(mainFile, name);

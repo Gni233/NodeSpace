@@ -31,9 +31,10 @@ async function importSimulation(includeManager = false) {
     new Map([[ './node-order', nodeOrderUrl ]]),
   );
   const groupUrl = await transpiledDataUrl(path.join(sourceRoot, 'group-membership.ts'));
+  const motionUrl = await transpiledDataUrl(path.join(sourceRoot, 'hierarchy-motion.ts'));
   const hitUrl = await transpiledDataUrl(
     path.join(sourceRoot, 'geometry', 'hit.ts'),
-    new Map([[ '../group-membership', groupUrl ]]),
+    new Map([[ '../group-membership', groupUrl ], [ '../hierarchy-motion', motionUrl ]]),
   );
   const d3Url = pathToFileURL(require.resolve('d3')).href;
   const simulationUrl = await transpiledDataUrl(
@@ -239,6 +240,64 @@ test('a rootless cycle stays visible and a lifted branch below it can still fold
   assert.deepEqual(getCollapsedHierarchyHiddenNodeIds(graph), new Set(['child', 'leaf']));
   graph.nodes[1].collapsed = false;
   assert.deepEqual(getCollapsedHierarchyHiddenNodeIds(graph), new Set());
+});
+
+test('folded exits group the real links by direction and retain exact original edge identities', async () => {
+  const { getHierarchyFoldProjection, collectFoldedLinks } = await importGraphVisibility();
+  const nodes = [
+    { id: 'a', headingLevel: 2, collapsed: true }, { id: 'b', headingLevel: 2, collapsed: true },
+    { id: 'a1', headingLevel: 3 }, { id: 'a2', headingLevel: 3 }, { id: 'b1', headingLevel: 3 },
+    { id: 'outside', headingLevel: 1 },
+  ];
+  const edges = [
+    { source: 'a', target: 'a1' }, { source: 'a', target: 'a2' }, { source: 'b', target: 'b1' },
+    { source: 'a1', target: 'b', arrow: true, color: '#987', label: '支撑' },
+    { source: { id: 'a2' }, target: 'b', arrow: true, color: '#987', label: '补充' },
+    { source: 'b1', target: 'a', arrow: true, label: '回查' },
+    { source: 'a2', target: 'b', label: '相关' }, { source: 'a1', target: 'outside', label: '一起观察' },
+    { source: 'a1', target: 'b1', _dyingAt: 1 },
+  ];
+  const graph = { nodes, edges, groups: [] };
+  const original = structuredClone(graph);
+  const { hidden, foldedOwners } = getHierarchyFoldProjection(graph);
+  assert.deepEqual(hidden, new Set(['a1', 'a2', 'b1']));
+  const groups = collectFoldedLinks(edges, foldedOwners, hidden);
+  assert.deepEqual(groups.map(({ edge, originals }) => [edge.source, edge.target, edge.arrow, originals.length]), [
+    ['a', 'b', true, 2], ['b', 'a', true, 1], ['a', 'b', false, 1], ['a', 'outside', false, 1],
+  ]);
+  assert.equal(groups[0].edge.label, '');
+  assert.equal(groups[0].edge.color, '#987');
+  assert.equal(groups[0].originals[1], edges[4]);
+  assert.equal(groups[1].sourceFolded, true);
+  assert.equal(groups[3].edge.label, '一起观察');
+  assert.deepEqual(collectFoldedLinks(edges, foldedOwners, new Set([...hidden, 'outside'])).length, 3);
+  assert.deepEqual(graph, original);
+  nodes[0].collapsed = false;
+  const expanded = getHierarchyFoldProjection(graph);
+  assert.deepEqual(collectFoldedLinks(edges, expanded.foldedOwners, expanded.hidden).map(link => link.originals), [[edges[5]]]);
+});
+
+test('a relation peek reveals just the chosen lineage on both sides', async () => {
+  const { createFoldedRelationPlanner } = await importGraphVisibility();
+  const nodes = [
+    { id: 'a', headingLevel: 2, collapsed: true }, { id: 'b', headingLevel: 2, collapsed: true },
+    { id: 'parent', headingLevel: 3, collapsed: true }, { id: 'sibling', headingLevel: 3 },
+    { id: 'leaf', headingLevel: 4 }, { id: 'target', headingLevel: 3 },
+  ];
+  const edges = [
+    { source: 'a', target: 'parent' }, { source: 'a', target: 'sibling' },
+    { source: 'parent', target: 'leaf' }, { source: 'b', target: 'target' },
+    { source: { id: 'leaf' }, target: 'target', label: '验证', arrow: true },
+  ];
+  const graph = { nodes, edges, groups: [] }, before = structuredClone(graph);
+  const path = createFoldedRelationPlanner(graph)(edges[4]);
+  assert.deepEqual(path.revealedIds, new Set(['parent', 'leaf', 'target']));
+  assert.deepEqual(path.nodeIds, new Set(['a', 'b', 'parent', 'leaf', 'target']));
+  assert.equal(path.focusId, 'target');
+  assert.equal(path.edges.length, 4);
+  for (const index of [0, 2, 3, 4]) assert.ok(path.edges.includes(edges[index]));
+  assert.equal(path.edges.at(-1), edges[4]);
+  assert.deepEqual(graph, before);
 });
 
 test('static and force simulations reuse visible positions and safely rejoin folded nodes without duplicates', async () => {

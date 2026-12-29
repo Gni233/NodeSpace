@@ -12,17 +12,18 @@ test('a prompt inside the workbench keeps keyboard focus inside its overlay', as
   const ts = createRequire(import.meta.url)('typescript');
   const script = (await source('dialog.ts')).replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
   const code = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
-  const dialog = {};
-  const fakeDocument = { body: {}, querySelector: () => dialog, activeElement: null };
+  const dialog = {}, composer = {};
+  const fakeDocument = { body: {}, querySelectorAll: () => [dialog, composer], activeElement: null };
   const { activeDialogContainer, wrapDialogTab } = new Function('document',
     `${code}\nreturn { activeDialogContainer, wrapDialogTab };`)(fakeDocument);
-  const control = () => ({ focus() { fakeDocument.activeElement = this; } });
+  const control = () => ({ closest: () => dialog, focus() { fakeDocument.activeElement = this; } });
   const first = control(), last = control();
   const overlay = { contains: element => element === first || element === last };
   const tab = shiftKey => ({ key: 'Tab', shiftKey, preventDefault() { this.prevented = true; } });
 
-  assert.equal(activeDialogContainer(), dialog);
+  assert.equal(activeDialogContainer(), composer);
   first.focus();
+  assert.equal(activeDialogContainer(), dialog);
   const backwards = tab(true);
   wrapDialogTab(backwards, overlay, first, last);
   assert.equal(fakeDocument.activeElement, last);

@@ -24,12 +24,12 @@ export function searchResultViewport(count: number, scrollTop: number, height: n
   };
 }
 
-const normalize = (value: unknown): string =>
+export const normalizeSearchText = (value: unknown): string =>
   String(value ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 
 export function matchSearchText(value: unknown, query: unknown, mode: SearchMatchMode): boolean {
-  const haystack = normalize(value);
-  const needle = normalize(query);
+  const haystack = normalizeSearchText(value);
+  const needle = normalizeSearchText(query);
   if (!needle) return false;
   if (mode === 'startsWith') return haystack.startsWith(needle);
   if (mode === 'endsWith') return haystack.endsWith(needle);
@@ -47,7 +47,7 @@ export function matchSearchText(value: unknown, query: unknown, mode: SearchMatc
 const excerptAround = (value: string, query: string, limit = 76): string => {
   const clean = value.replace(/\s+/g, ' ').trim();
   if (clean.length <= limit) return clean;
-  const index = normalize(clean).indexOf(normalize(query));
+  const index = normalizeSearchText(clean).indexOf(normalizeSearchText(query));
   const start = Math.max(0, index < 0 ? 0 : index - Math.floor(limit * 0.3));
   return `${start > 0 ? '…' : ''}${clean.slice(start, start + limit).trim()}${start + limit < clean.length ? '…' : ''}`;
 };
@@ -58,7 +58,7 @@ export function searchGraph(
   field: SearchField = 'all',
   mode: SearchMatchMode = 'contains',
 ): GraphSearchResult[] {
-  const needle = normalize(query);
+  const needle = normalizeSearchText(query);
   if (!needle) return [];
   const results: GraphSearchResult[] = [];
 
@@ -72,7 +72,7 @@ export function searchGraph(
     let score = 0;
     if ((field === 'all' || field === 'name') && matchSearchText(label, needle, mode)) {
       fields.push('name');
-      const normalizedLabel = normalize(label);
+      const normalizedLabel = normalizeSearchText(label);
       score += normalizedLabel === needle ? 160 : normalizedLabel.startsWith(needle) ? 120 : 90;
     }
     if ((field === 'all' || field === 'tags') && tags.some(tag => matchSearchText(tag, needle, mode))) {

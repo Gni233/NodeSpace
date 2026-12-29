@@ -1,110 +1,191 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell, Tray } = require('electron');
+
+if (!app.requestSingleInstanceLock()) app.exit(0);
+
 const { randomUUID } = require('node:crypto');
 const path = require('path');
 const fs = require('fs');
 const { isPathAllowed, isPathInside } = require('./path-guard.cjs');
-const { MEDIA_EXTENSIONS, normalizeRelativePath, scanVault } = require('./vault-service.cjs');
+const { MEDIA_EXTENSIONS, normalizeRelativePath } = require('./vault-service.cjs');
+const { createVaultWorker } = require('./vault-worker.cjs');
 const { createFilePoller } = require('./file-poller.cjs');
 const { authorizedGraphRoot, createGraphFile } = require('./graph-create.cjs');
+const { resolveGraphDirectory } = require('./graph-folder.cjs');
+const { createDesktopWallpaper } = require('./desktop-wallpaper.cjs');
 
 // ---- File watching: 检测外部工具（MCP Server 等）修改的文件 ----
-const fileWatchers = new Map(); // dir → FSWatcher
-const watchRetries = new Map();
+let watchedWorkspace = null;
+let directoryWatcher = null;
+let watchRetry = null;
+let filePoller = null;
 let shuttingDown = false;
-let selfWriting = false; // 防止 app 自身写入触发重载
+const recentWrites = new Map();
 const pendingExternalChanges = new Map(); // fileName -> timeout
 
-function onFileWatcherEvent(filename) {
-  if (shuttingDown || !filename) return;
-  if (selfWriting) return;
-  const normalized = normalizeRelativePath(filename);
+function rememberWrite(filePath, stat) {
+  const key = process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath);
+  const previous = recentWrites.get(key);
+  if (previous) clearTimeout(previous.timer);
+  const timer = setTimeout(() => recentWrites.delete(key), 300);
+  timer?.unref?.();
+  recentWrites.set(key, { stat, timer });
+  if (watchedWorkspace && isPathInside(watchedWorkspace.workspaceRoot, filePath)) filePoller?.remember(filePath, stat);
+}
+
+function isWriteEcho(filePath) {
+  const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+  const recent = recentWrites.get(key);
+  if (!recent) return false;
+  try {
+    const observed = fs.statSync(filePath);
+    return observed.ino === recent.stat.ino && observed.size === recent.stat.size
+      && observed.mtimeMs === recent.stat.mtimeMs && observed.ctimeMs === recent.stat.ctimeMs;
+  } catch {
+    return false;
+  }
+}
+
+function onFileWatcherEvent(scope, filename, checkEcho = false) {
+  if (shuttingDown || watchedWorkspace !== scope || !filename) return;
+  const absolute = path.resolve(scope.workspaceRoot, filename);
+  if (!isPathInside(scope.workspaceRoot, absolute)) return;
+  const normalized = normalizeRelativePath(path.relative(scope.workspaceRoot, absolute));
   const extension = path.extname(normalized).toLowerCase();
-  const isGraph = extension === '.json';
+  const isGraph = extension === '.json' && isPathInside(scope.graphRoot, absolute);
   const isVaultResource = extension === '.md' || MEDIA_EXTENSIONS.has(extension);
   if (!isGraph && !isVaultResource) return;
+  if (checkEcho && isWriteEcho(absolute)) return;
   if (isVaultResource && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('vault-file-change', normalized);
+    mainWindow.webContents.send('vault-file-change', normalized, scope);
   }
   if (!isGraph) return;
   const graphName = normalized.replace(/\.json$/i, '');
   // 防抖：500ms 内的重复事件合并
   const existing = pendingExternalChanges.get(graphName);
   if (existing) clearTimeout(existing);
-  pendingExternalChanges.set(graphName, setTimeout(() => {
+  const timer = setTimeout(() => {
+    if (watchedWorkspace !== scope || pendingExternalChanges.get(graphName) !== timer) return;
     pendingExternalChanges.delete(graphName);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('file-external-change', graphName);
+      mainWindow.webContents.send('file-external-change', graphName, scope);
     }
-  }, 500));
+  }, 500);
+  pendingExternalChanges.set(graphName, timer);
 }
 
-function watchDir(dirPath) {
-  if (shuttingDown || fileWatchers.has(dirPath)) return;
+function watchWorkspace(scope) {
+  if (shuttingDown || watchedWorkspace !== scope || directoryWatcher) return;
   const retry = () => {
-    if (shuttingDown || watchRetries.has(dirPath)) return;
-    const timer = setTimeout(() => { watchRetries.delete(dirPath); watchDir(dirPath); }, 5000);
-    timer.unref?.();
-    watchRetries.set(dirPath, timer);
+    if (shuttingDown || watchedWorkspace !== scope || watchRetry) return;
+    watchRetry = setTimeout(() => {
+      if (watchedWorkspace !== scope) return;
+      watchRetry = null;
+      watchWorkspace(scope);
+    }, 5000);
+    watchRetry.unref?.();
   };
   try {
-    const w = fs.watch(dirPath, { recursive: true }, (_eventType, filename) => {
-      onFileWatcherEvent(filename);
+    const watcher = fs.watch(scope.workspaceRoot, { recursive: true }, (_eventType, filename) => {
+      if (directoryWatcher === watcher) onFileWatcherEvent(scope, filename, true);
     });
-    w.on('error', () => {
-      fileWatchers.delete(dirPath);
-      w.close();
+    directoryWatcher = watcher;
+    watcher.on('error', () => {
+      if (directoryWatcher !== watcher) return;
+      directoryWatcher = null;
+      watcher.close();
       retry();
     });
-    fileWatchers.set(dirPath, w);
   } catch {
     retry();
   }
 }
 
-function startFileWatcher() {
-  for (const dir of allowedDirs) {
-    if (fs.existsSync(dir)) watchDir(dir);
+function stopFileWatching() {
+  watchedWorkspace = null;
+  const watcher = directoryWatcher;
+  directoryWatcher = null;
+  watcher?.close();
+  if (watchRetry) clearTimeout(watchRetry);
+  watchRetry = null;
+  for (const timer of pendingExternalChanges.values()) clearTimeout(timer);
+  pendingExternalChanges.clear();
+  filePoller?.stop();
+  filePoller = null;
+}
+
+function pollWatchedWorkspace() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    filePoller?.poll().catch(error => console.warn('[nodespace] File polling:', error.message));
   }
 }
 
-// ---- Polling fallback：fs.watch 在 Windows 上可能丢事件，用轮询兜底 ----
-const filePoller = createFilePoller({
-  getRoots: () => allowedDirs,
-  isWriting: () => selfWriting,
-  onChange: filename => onFileWatcherEvent(filename),
-});
-let pollingTimer = null;
+function updateWatchedWorkspace(config) {
+  if (shuttingDown) return;
+  const configured = typeof config.folderPath === 'string' && config.folderPath ? path.resolve(config.folderPath) : null;
+  if (configured && (!isAllowed(configured) || !fs.existsSync(configured))) {
+    stopFileWatching();
+    return;
+  }
+  const workspaceRoot = configured ?? BASE_DIR;
+  let graphRoot = workspaceRoot;
+  try { graphRoot = resolveGraphDirectory(workspaceRoot, config.graphFolderRelative).graphRootPath; }
+  catch {}
+  if (watchedWorkspace && path.relative(watchedWorkspace.workspaceRoot, workspaceRoot) === ''
+    && path.relative(watchedWorkspace.graphRoot, graphRoot) === '') return;
 
-// 标记 app 自身正在写入（在 fs-write-file handler 中使用）
-ipcMain.handle('fs-begin-write', () => { selfWriting = true; });
-ipcMain.handle('fs-end-write', () => { selfWriting = false; });
+  stopFileWatching();
+  const scope = watchedWorkspace = { workspaceRoot, graphRoot };
+  filePoller = createFilePoller({
+    getRoots: () => [scope.workspaceRoot],
+    onChange: filename => onFileWatcherEvent(scope, filename),
+  });
+  watchWorkspace(scope);
+  pollWatchedWorkspace();
+}
+
+let pollingTimer = null;
 
 // 注册允许的目录（渲染进程从 config 中恢复时调用）
 ipcMain.handle('fs-add-allowed-dir', async (_, dirPath) => {
   if (dirPath && fs.existsSync(dirPath)) {
     const resolved = path.resolve(dirPath);
     allowedDirs.add(resolved);
-    watchDir(resolved); // 启动文件监听
+    const config = readAppConfig();
+    if (typeof config.folderPath === 'string' && config.folderPath && path.relative(resolved, path.resolve(config.folderPath)) === '') {
+      updateWatchedWorkspace(config);
+    }
     return { ok: true };
   }
   return { error: 'Directory not found' };
 });
 
 // Vite 开发服务器 URL
-const DEV_URL = 'http://localhost:5174';
+const developmentPort = Number(process.env.NODESPACE_VITE_PORT);
+const DEV_URL = Number.isInteger(developmentPort) && developmentPort > 0 && developmentPort <= 65535
+  ? `http://127.0.0.1:${developmentPort}` : 'http://localhost:5174';
+const windowsIcon = () => path.join(__dirname, '..', app.isPackaged ? 'dist' : 'public', 'icon.ico');
 let mainWindow = null;
 let windowDrag = null;
+let lastWindowDragSize = null;
 let allowWindowClose = false;
 let closeRequestPending = false;
+let desktopWallTray = null;
+let desktopWallReady = false;
+let pendingDesktopWallRequest = null;
+let pendingDesktopWallCapture = null;
+let desktopWallAction = 0;
+let desktopWallpaper = null;
+let wallpaperQuitChecked = false;
+let quitting = false;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
-    minWidth: 800,
+    minWidth: 560,
     minHeight: 600,
     title: 'NodeSpace',
-    icon: process.platform === 'win32' ? path.join(__dirname, '..', app.isPackaged ? 'dist' : 'public', 'icon.ico') : undefined,
+    icon: process.platform === 'win32' ? windowsIcon() : undefined,
     backgroundColor: '#1e1e22',
     frame: false,
     webPreferences: {
@@ -114,10 +195,12 @@ function createWindow() {
     },
   });
 
-  // 开发模式加载 Vite dev server，生产模式加载打包文件
-  if (process.env.NODE_ENV === 'development') {
+  // 只有未打包的开发入口才连接 Vite。
+  if (!app.isPackaged && process.env.NODE_ENV === 'development') {
     mainWindow.loadURL(DEV_URL);
-    mainWindow.webContents.openDevTools({ mode: 'detach' });
+    if (process.env.NODESPACE_DESKTOP_LAUNCHER !== '1') {
+      mainWindow.webContents.openDevTools({ mode: 'detach' });
+    }
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
@@ -127,19 +210,124 @@ function createWindow() {
 
   mainWindow.on('maximize', () => mainWindow?.webContents.send('window-maximize-change', true));
   mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window-maximize-change', false));
+  mainWindow.webContents.on('did-start-navigation', details => {
+    if (details.isMainFrame && !details.isSameDocument) desktopWallReady = false;
+  });
   mainWindow.on('close', (event) => {
     if (allowWindowClose) return;
     event.preventDefault();
     if (closeRequestPending) return;
     closeRequestPending = true;
-    mainWindow?.webContents.send('app-before-close');
+    if (!desktopWallTray || desktopWallReady) mainWindow?.webContents.send('app-before-close');
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
     windowDrag = null;
+    lastWindowDragSize = null;
     allowWindowClose = false;
     closeRequestPending = false;
+    desktopWallReady = false;
+    pendingDesktopWallRequest = null;
+    pendingDesktopWallCapture = null;
   });
+}
+
+function sendDesktopWallRequest() {
+  if (!desktopWallReady || !pendingDesktopWallRequest || closeRequestPending) return;
+  mainWindow?.webContents.send('desktop-wall-request', pendingDesktopWallRequest);
+  pendingDesktopWallRequest = null;
+}
+
+function showDesktopWallWindow() {
+  const window = mainWindow;
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  if (!window.isFullScreen()) {
+    const content = window.getContentBounds();
+    const right = content.x + content.width;
+    // Leave room for the frameless window controls and their insets in screen DIPs.
+    const controls = { left: right - 144, right: right - 8, top: content.y + 8, bottom: content.y + 56 };
+    const controlsVisible = screen.getAllDisplays().some(({ workArea }) =>
+      controls.left >= workArea.x && controls.right <= workArea.x + workArea.width
+      && controls.top >= workArea.y && controls.bottom <= workArea.y + workArea.height);
+    if (!controlsVisible) {
+      const { workArea } = screen.getDisplayMatching(content);
+      const normal = window.getNormalBounds();
+      const [minWidth, minHeight] = window.getMinimumSize();
+      const width = Math.max(minWidth, Math.min(normal.width, workArea.width));
+      const height = Math.max(minHeight, Math.min(normal.height, workArea.height));
+      // A work area smaller than the minimum window size can still show its upper-right corner.
+      const x = Math.min(Math.max(normal.x, workArea.x), workArea.x + workArea.width - width);
+      const y = Math.max(workArea.y, Math.min(normal.y, workArea.y + workArea.height - height));
+      const maximized = window.isMaximized();
+      if (maximized) window.unmaximize();
+      window.setBounds({ x, y, width, height });
+      if (maximized) window.maximize();
+    }
+  }
+  window.show();
+  window.focus();
+}
+
+function openDesktopWall(preview = false, target = null) {
+  desktopWallAction++;
+  if (!mainWindow) createWindow();
+  showDesktopWallWindow();
+  pendingDesktopWallCapture = target && { id: randomUUID(), target };
+  const capture = pendingDesktopWallCapture && {
+    id: pendingDesktopWallCapture.id, width: target.width, height: target.height,
+  };
+  pendingDesktopWallRequest = { preview, capture };
+  sendDesktopWallRequest();
+}
+
+async function showDesktopWallpaperError(error) {
+  const options = { type: 'warning', message: '桌面墙面', detail: error.message };
+  if (mainWindow?.isVisible()) await dialog.showMessageBox(mainWindow, options);
+  else await dialog.showMessageBox(options);
+}
+
+async function exportDesktopWall() {
+  const action = ++desktopWallAction;
+  try {
+    const target = await desktopWallpaper.inspect();
+    if (action === desktopWallAction && !quitting) openDesktopWall(true, target);
+  } catch (error) {
+    if (action === desktopWallAction && !quitting) await showDesktopWallpaperError(error);
+  }
+}
+
+async function restoreDesktopWall() {
+  desktopWallAction++;
+  pendingDesktopWallRequest = null;
+  pendingDesktopWallCapture = null;
+  try { await desktopWallpaper.restore(); }
+  catch (error) { await showDesktopWallpaperError(error); }
+}
+
+function createDesktopWallTray(argv = process.argv) {
+  if (desktopWallTray || process.platform !== 'win32' || !argv.includes('--desktop-wall-preview')) return;
+  try {
+    desktopWallTray = new Tray(windowsIcon());
+    desktopWallTray.setToolTip('NodeSpace');
+    desktopWallTray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开主界面', click: () => openDesktopWall() },
+      { label: '预览桌面墙面', click: () => openDesktopWall(true) },
+      { label: '将当前墙面设为桌面', click: () => void exportDesktopWall() },
+      { label: '恢复原桌面', click: () => void restoreDesktopWall() },
+      { type: 'separator' },
+      { label: '退出 NodeSpace', click: () => {
+        if (mainWindow?.isMinimized()) mainWindow.restore();
+        mainWindow?.show();
+        app.quit();
+      } },
+    ]));
+    desktopWallTray.on('click', () => openDesktopWall());
+  } catch (error) {
+    desktopWallTray?.destroy();
+    desktopWallTray = null;
+    console.warn('[nodespace] Desktop wall tray:', error.message);
+  }
 }
 
 // Allowed base directory for file system operations
@@ -171,7 +359,6 @@ ipcMain.handle('fs-read-file', async (_, filePath) => {
 
 ipcMain.handle('fs-write-file', async (_, filePath, content, expectedContent) => {
   let stagedPath;
-  let replacing = false;
   try {
     if (!isAllowed(filePath)) return { error: 'Access denied' };
     if (expectedContent !== undefined && typeof expectedContent !== 'string') return { error: 'Invalid expected file contents' };
@@ -182,22 +369,22 @@ ipcMain.handle('fs-write-file', async (_, filePath, content, expectedContent) =>
     finally { fs.closeSync(fd); }
 
     if (expectedContent !== undefined) {
-      const diskContent = fs.readFileSync(filePath, 'utf-8');
+      let diskContent;
+      try { diskContent = fs.readFileSync(filePath, 'utf-8'); }
+      catch (error) {
+        if (error.code === 'ENOENT') return { error: error.message, missing: true };
+        throw error;
+      }
       if (diskContent !== expectedContent) return { conflict: true, content: diskContent };
     }
 
-    replacing = true;
-    selfWriting = true;
     fs.renameSync(tempPath, filePath);
     stagedPath = undefined;
-    // 记录写入后的 mtime，防止 pollingFallback 误判为自己的修改
-    try { filePoller.remember(filePath, fs.statSync(filePath)); } catch {}
-    // 延迟清除标记，防止后续 fs.watch 事件误判
-    setTimeout(() => { selfWriting = false; }, 300);
+    // Match only the exact version we wrote. Changes to other files still reach the renderer.
+    try { rememberWrite(filePath, fs.statSync(filePath)); } catch {}
     return { ok: true };
   }
   catch (e) {
-    if (replacing) selfWriting = false;
     return { error: e.message };
   } finally {
     if (stagedPath) {
@@ -213,7 +400,7 @@ ipcMain.handle('fs-create-graph', (_, mountPath, fileName, content) => {
     const outcome = createGraphFile([root], mountPath, fileName, content);
     if (outcome === 'created') {
       const filePath = path.join(mountPath, fileName);
-      try { filePoller.remember(filePath, fs.statSync(filePath)); } catch {}
+      try { rememberWrite(filePath, fs.statSync(filePath)); } catch {}
     }
     return { outcome };
   } catch (error) {
@@ -254,20 +441,51 @@ function renameFileWithoutReplacement(oldPath, newPath) {
   if (path.resolve(oldPath) === path.resolve(newPath)) return;
   if (!source.isFile()) throw new Error('Only regular files can be renamed');
 
-  // Publishing with a hard link fails atomically if the new name already exists.
-  fs.linkSync(oldPath, newPath);
-  const bothNamesMatchSource = () => [oldPath, newPath].every(filePath => {
-    const stat = fs.lstatSync(filePath, { bigint: true });
-    return stat.dev === source.dev && stat.ino === source.ino;
-  });
+  const identity = filePath => fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  const sameEntry = (stat, expected) => Boolean(stat && expected && stat.dev === expected.dev && stat.ino === expected.ino);
+  const sameVersion = (stat, expected) => sameEntry(stat, expected) && stat.size === expected.size
+    && stat.mtimeNs === expected.mtimeNs && stat.ctimeNs === expected.ctimeNs;
+
+  let copy;
   try {
-    if (!bothNamesMatchSource()) throw new Error('File changed during rename');
+    // Publishing with a hard link fails atomically if the new name already exists.
+    fs.linkSync(oldPath, newPath);
+  } catch (error) {
+    if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].includes(error.code)) throw error;
+    const contents = fs.readFileSync(oldPath);
+    if (!sameVersion(identity(oldPath), source)) throw new Error('文件在移动期间已变化');
+    try {
+      fs.copyFileSync(oldPath, newPath, fs.constants.COPYFILE_EXCL);
+    } catch (copyError) {
+      if (copyError.code !== 'EEXIST' && identity(newPath)) {
+        throw new Error(`${copyError.message}（目标路径仍有文件，请检查）`);
+      }
+      throw copyError;
+    }
+    copy = { contents, target: null };
+  }
+
+  const matches = (filePath, stat, expected) => copy
+    ? sameVersion(stat, expected) && fs.readFileSync(filePath).equals(copy.contents) && sameVersion(identity(filePath), expected)
+    : sameEntry(stat, expected);
+  try {
+    if (copy) copy.target = identity(newPath);
+    if (!matches(newPath, identity(newPath), copy ? copy.target : source) || !matches(oldPath, identity(oldPath), source)) {
+      throw new Error('文件在移动期间已变化');
+    }
     fs.unlinkSync(oldPath);
   } catch (error) {
-    // Roll back only if the original is still present and the target is our link.
-    try { if (bothNamesMatchSource()) fs.unlinkSync(newPath); }
-    catch (cleanupError) {
-      if (cleanupError.code !== 'ENOENT') console.warn('[nodespace] Could not undo failed file rename:', cleanupError.message);
+    // Roll back only while the original and the destination still match what we transferred.
+    try {
+      const target = identity(newPath);
+      if (target) {
+        if (!matches(newPath, target, copy ? copy.target : source) || !matches(oldPath, identity(oldPath), source)) {
+          throw new Error('文件已变化，保留目标文件');
+        }
+        fs.unlinkSync(newPath);
+      }
+    } catch (cleanupError) {
+      if (cleanupError.code !== 'ENOENT') throw new Error(`${error.message}（无法撤销目标文件：${cleanupError.message}）`);
     }
     throw error;
   }
@@ -312,10 +530,11 @@ ipcMain.handle('fs-stat', async (_, p) => {
   }
 });
 
+const vaultWorker = createVaultWorker();
 ipcMain.handle('vault-scan', async (_, rootPath, graphFolderRelative) => {
   try {
     if (!isAllowed(rootPath)) return { error: 'Access denied' };
-    return scanVault(rootPath, graphFolderRelative);
+    return await vaultWorker.scan(rootPath, graphFolderRelative);
   } catch (e) { return { error: e.message }; }
 });
 
@@ -384,6 +603,9 @@ ipcMain.on('window-drag', ({ sender }, phase) => {
   const target = mainWindow;
   if (!target || sender !== target.webContents) return;
   if (phase === 'end') {
+    if (windowDrag?.moving) {
+      lastWindowDragSize = { requested: windowDrag.size, measured: target.getNormalBounds() };
+    }
     windowDrag = null;
     return;
   }
@@ -391,25 +613,76 @@ ipcMain.on('window-drag', ({ sender }, phase) => {
   if (phase === 'start') {
     const cursor = screen.getCursorScreenPoint();
     const bounds = target.getBounds();
-    const fraction = Math.max(0, Math.min(1, (cursor.x - bounds.x) / bounds.width));
-    windowDrag = { target, offsetX: cursor.x - bounds.x, offsetY: cursor.y - bounds.y, fraction };
+    const normal = target.getNormalBounds();
+    const measured = lastWindowDragSize?.measured;
+    // At fractional Windows scaling a position update can round the reported
+    // size. Reuse the requested size until an external resize changes it.
+    const size = measured?.width === normal.width && measured?.height === normal.height
+      ? lastWindowDragSize.requested
+      : { width: normal.width, height: normal.height };
+    const offsetX = cursor.x - bounds.x;
+    windowDrag = {
+      target, size, offsetX, offsetY: cursor.y - bounds.y,
+      rightInset: Math.max(0, bounds.width - offsetX), moving: false,
+    };
   } else if (phase === 'move' && windowDrag?.target === target) {
     if (target.isMaximized()) {
-      windowDrag.offsetX = Math.round(target.getNormalBounds().width * windowDrag.fraction);
+      // The draggable controls are fixed to the right edge at every window width.
+      windowDrag.offsetX = Math.max(0, windowDrag.size.width - windowDrag.rightInset);
       target.unmaximize();
     }
     const cursor = screen.getCursorScreenPoint();
-    target.setPosition(cursor.x - windowDrag.offsetX, cursor.y - windowDrag.offsetY);
+    target.setBounds({
+      ...windowDrag.size,
+      x: cursor.x - windowDrag.offsetX,
+      y: cursor.y - windowDrag.offsetY,
+    });
+    windowDrag.moving = true;
   }
 });
 ipcMain.on('window-close-ready', () => {
   if (!mainWindow) return;
-  allowWindowClose = true;
   closeRequestPending = false;
+  if (desktopWallTray && !quitting) {
+    if (pendingDesktopWallRequest) {
+      sendDesktopWallRequest();
+      return;
+    }
+    pendingDesktopWallCapture = null;
+    mainWindow.hide();
+    return;
+  }
+  allowWindowClose = true;
   mainWindow.close();
 });
 ipcMain.on('window-close-cancel', () => {
   closeRequestPending = false;
+  quitting = false;
+  sendDesktopWallRequest();
+});
+ipcMain.on('desktop-wall-ready', ({ sender }) => {
+  if (sender !== mainWindow?.webContents) return;
+  desktopWallReady = true;
+  if (!desktopWallTray) return;
+  if (closeRequestPending) sender.send('app-before-close');
+  else sendDesktopWallRequest();
+});
+ipcMain.handle('desktop-wall-frame', async ({ sender }, id, image) => {
+  const capture = pendingDesktopWallCapture;
+  if (quitting || closeRequestPending || !desktopWallTray || sender !== mainWindow?.webContents
+    || !capture || capture.id !== id || !(image instanceof ArrayBuffer)) {
+    return { error: '桌面墙面请求已结束。' };
+  }
+  pendingDesktopWallCapture = null;
+  const window = mainWindow;
+  const action = desktopWallAction;
+  try {
+    await desktopWallpaper.apply(Buffer.from(image), capture.target);
+    if (!quitting && window === mainWindow && action === desktopWallAction) window.close();
+    return { ok: true };
+  } catch (error) {
+    return { error: error.message };
+  }
 });
 ipcMain.handle('window-is-maximized', () => mainWindow?.isMaximized() ?? false);
 
@@ -428,6 +701,7 @@ ipcMain.handle('config-write', (_, updates) => {
     const current = readAppConfig();
     Object.assign(current, updates);
     fs.writeFileSync(cp, JSON.stringify(current, null, 2), 'utf-8');
+    updateWatchedWorkspace(current);
     return { ok: true };
   } catch (e) { return { error: e.message }; }
 });
@@ -443,26 +717,39 @@ function restoreConfiguredFolderAccess() {
 }
 
 app.whenReady().then(() => {
+  if (process.platform === 'win32') {
+    desktopWallpaper = createDesktopWallpaper(app.getPath('userData'));
+    if (desktopWallpaper.hasWork()) void restoreDesktopWall();
+  }
+  createDesktopWallTray();
   restoreConfiguredFolderAccess();
   createWindow();
-  startFileWatcher();
-  const poll = () => {
-    if (mainWindow && !mainWindow.isDestroyed()) filePoller.poll().catch(error => console.warn('[nodespace] File polling:', error.message));
-  };
-  poll(); // Establish the baseline immediately while the first window loads.
-  pollingTimer = setInterval(poll, 5000);
+  updateWatchedWorkspace(readAppConfig());
+  pollingTimer = setInterval(pollWatchedWorkspace, 5000);
   pollingTimer.unref?.();
 });
-app.on('will-quit', () => {
+app.on('second-instance', (_event, argv) => {
+  if (quitting || !mainWindow) return;
+  createDesktopWallTray(argv);
+  if (desktopWallTray) openDesktopWall();
+  else showDesktopWallWindow();
+});
+app.on('before-quit', () => { quitting = true; });
+app.on('will-quit', event => {
+  if (desktopWallpaper?.hasWork() && !wallpaperQuitChecked) {
+    event.preventDefault();
+    wallpaperQuitChecked = true;
+    void restoreDesktopWall().finally(() => app.quit());
+    return;
+  }
+  desktopWallTray?.destroy();
+  desktopWallTray = null;
   shuttingDown = true;
+  void vaultWorker.close();
   if (pollingTimer) clearInterval(pollingTimer);
-  filePoller.stop();
-  for (const watcher of fileWatchers.values()) watcher.close();
-  fileWatchers.clear();
-  for (const timer of watchRetries.values()) clearTimeout(timer);
-  watchRetries.clear();
-  for (const timer of pendingExternalChanges.values()) clearTimeout(timer);
-  pendingExternalChanges.clear();
+  stopFileWatching();
+  for (const { timer } of recentWrites.values()) clearTimeout(timer);
+  recentWrites.clear();
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });

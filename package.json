@@ -1,6 +1,6 @@
 {
   "name": "nodespace",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
@@ -10,7 +10,7 @@
     "test": "node --test tests/*.test.mjs",
     "check": "npm run test && npm run build",
     "preview": "vite preview",
-    "electron:dev": "concurrently --kill-others --success first \"vite --strictPort\" \"wait-on --timeout 20000 http://localhost:5174 && cross-env NODE_ENV=development electron .\"",
+    "electron:dev": "node scripts/start-desktop.mjs",
     "electron:build": "npm run build && npm run electron:package --",
     "electron:package": "electron-builder --publish never",
     "android:sync": "npm run build && cap sync android",
@@ -29,6 +29,7 @@
     "@codemirror/view": "^6.43.15",
     "d3": "^7.9.0",
     "katex": "^0.19.1",
+    "markdown-it": "15.0.3",
     "pixi-filters": "^6.1.5",
     "pixi-viewport": "^6.0.3",
     "pixi.js": "^8.18.1"

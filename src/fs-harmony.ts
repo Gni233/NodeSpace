@@ -2,7 +2,7 @@
  * 鸿蒙 WebView 文件系统模块
  * 使用 localStorage 存储图数据（无原生文件系统访问）
  */
-import { GraphData } from './data/storage';
+import { createStorageAdapter, type GraphData } from './data/storage';
 
 const STORAGE_PREFIX = 'fg-data-';
 
@@ -123,6 +123,7 @@ export function createHarmonyFileImporter(onDone: () => void): { label: HTMLElem
 import { FileAdapter, joinPath, ok, err, replacePathName } from './file-adapter';
 
 export function createHarmonyAdapter(): FileAdapter {
+  const transfer = createStorageAdapter();
   const dedup = async (baseName: string): Promise<string> => {
     const files = await listFilesHarmony();
     let n = 2;
@@ -154,14 +155,7 @@ export function createHarmonyAdapter(): FileAdapter {
       catch { return ok(true); }
     },
     async renameFile(oldPath, newName) {
-      try {
-        const content = await readFileHarmony(oldPath);
-        if (!content) return err('Source not found');
-        const wrote = await writeFileHarmony(replacePathName(oldPath, newName), content);
-        if (!wrote) return err('Write failed');
-        await deleteFileHarmony(oldPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      return transfer.renameFile(oldPath, newName);
     },
     async copyFile(path) {
       try {
@@ -172,16 +166,7 @@ export function createHarmonyAdapter(): FileAdapter {
       } catch (e: any) { return err(e.message); }
     },
     async moveFile(srcPath, dstDir) {
-      try {
-        const name = srcPath.split('/').pop()!;
-        const dstName = joinPath(dstDir, name);
-        const content = await readFileHarmony(srcPath);
-        if (!content) return err('Source not found');
-        const wrote = await writeFileHarmony(dstName, content);
-        if (!wrote) return err('Move write failed');
-        await deleteFileHarmony(srcPath);
-        return ok(true);
-      } catch (e: any) { return err(e.message); }
+      return transfer.moveFile(srcPath, dstDir);
     },
     async createDirectory(_dirPath) { return ok(true); },
     async suggestCopyName(baseName) {
