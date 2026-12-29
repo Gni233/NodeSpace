@@ -43,6 +43,8 @@ test('real MCP commands share creation semantics without silently changing legac
       {label:'override',headingLevel:99,collapsed:false},
     ]}),
   ]);
+  const metadata=JSON.parse(await readFile(new URL('../mcp-server/package.json',import.meta.url),'utf8'));
+  assert.deepEqual(result(replies,1).serverInfo,{name:metadata.name,version:metadata.version});
   const tools=result(replies,2).tools;
   assert.equal(tools.length,30);
   for(const expected of nodeCreationTools) assert.deepEqual(tools.find(x=>x.name===expected.name),expected);

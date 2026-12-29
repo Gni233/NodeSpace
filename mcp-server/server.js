@@ -1626,7 +1626,7 @@ const handlers = {
 
 // ---- MCP 协议处理 ----
 const SERVER_NAME = 'nodespace-mcp';
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 
 function handleRequest(req) {
   const { id, method, params } = req;
